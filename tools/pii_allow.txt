@@ -12,3 +12,5 @@ custom_components/vatsim_atc/core/engine.py	key-assignment	_published_tokens\.ge
 commit	email	^(author|committer|tagger) .* <\d+\+[A-Za-z0-9-]+@users\.noreply\.github\.com>
 apps/vatsim_atc_tracker/vatsim_atc_tracker.py	key-assignment	_published_tokens\.get|No token: AppDaemon restarted
 commit	email	^committer GitHub <noreply@github\.com> 
+tests/test_pass_eight.py	mobile_app	mobile_app_example_phone\b
+tests/test_pass_eight.py	media_player	media_player\.example_desk\b

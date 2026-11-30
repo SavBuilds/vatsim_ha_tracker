@@ -30,6 +30,10 @@ OPTIONS = {
 }
 
 
+def NOT_RECORDED(key):
+    """The reporter's callback for a delivered repair push, where a test does not use it."""
+
+
 class _Tracker:
     def __init__(self):
         self.published, self.last_health_check = {}, None
@@ -156,13 +160,14 @@ class Sending(Base):
         self.alerts.mode = rules.MODE_DISABLED
         self.alerts.enabled = {kind: False for kind in rules.KINDS}
         await found[0].async_press()
+        await self.hass.settle()                       # the press queues it as a task of the entry
         self.assertEqual((len(self.calls("notify")), len(self.calls("tts"))), (3, 2))
 
 
 class ProblemPushes(Base):
     async def test_a_new_repair_is_pushed_with_a_tag_whatever_the_alert_mode_is(self):
         self.alerts.mode = rules.MODE_DISABLED
-        self.alerts.problem_raised(problems.FEED_STALE)
+        self.alerts.problem_raised(problems.FEED_STALE, NOT_RECORDED)
         await self.hass.settle()
         text = "Open Settings > System > Repairs for what to check."
         self.assertEqual(self.calls(), [
@@ -210,7 +215,7 @@ class ProblemPushes(Base):
 
     async def test_pushes_for_repairs_can_be_switched_off(self):
         self.alerts.push_repairs = False
-        self.alerts.problem_raised(problems.FEED_STALE)
+        self.alerts.problem_raised(problems.FEED_STALE, NOT_RECORDED)
         await self.hass.settle()
         self.assertEqual(self.calls(), [])
 
@@ -323,9 +328,10 @@ class Defaults(Base):
                          ([const.SIDEBAR_TARGET], [], rules.MODE_PUSH_ONLY))
         self.assertIsNone(self.alerts.gate())
         await self.alerts.async_test()
+        await self.hass.settle()
         self.assertEqual(self.calls(), [("notify", "persistent_notification", {
             "title": "VATSIM test alert", "message": "This is a test of the VATSIM alerts."})])
-        self.alerts.problem_raised(problems.FEED_STALE)                       # the repair is already on screen
+        self.alerts.problem_raised(problems.FEED_STALE, NOT_RECORDED)                       # the repair is already on screen
         await self.hass.settle()
         self.assertEqual(len(self.calls()), 1)
 
@@ -428,7 +434,7 @@ class Stopping(Base):
         gate.release.set()
         await self.hass.settle()
         self.assertEqual((self.calls("notify"), self.calls("tts")), ([], []))
-        self.alerts.problem_raised(problems.FEED_STALE)                       # after the stop: nothing
+        self.alerts.problem_raised(problems.FEED_STALE, NOT_RECORDED)                       # after the stop: nothing
         await self.hass.settle()
         self.assertEqual(self.calls(), [])
 
@@ -562,6 +568,7 @@ class RepeatPushes(Base):
         self.assertEqual(len(self.calls()), 2)                                # raised again, not pushed again
         self.health(**dict(self.EXPIRED, navdata_status="active", navdata_days_expired=0))
         await self.check(second)                                              # fixed
+        await asyncio.sleep(0.05)                                             # the delayed save
         self.assertEqual(self.hass.storage["vatsim_atc.entry1.pushed_repairs"], {"keys": []})
         self.health(**self.EXPIRED)
         await self.check(second)                                              # back: a new fault
@@ -642,10 +649,27 @@ class StandIns(Base):
         for domain, service, data in (("notify", "mobile_app_example_phone", {"title": "T"}),
                                       ("notify", "send_message", {"entity_id": "notify.example_watch", "message": "M", "data": {}}),
                                       ("tts", "speak", {"entity_id": "tts.x", "message": "M"}),
-                                      ("persistent_notification", "create", {"message": 5})):
-            with self.assertRaises(ha_stubs.ServiceDataInvalid, msg=f"{domain}.{service}"):
+                                      # V9 (pass 8, R40): each key's type, as HA's schemas check it.
+                                      ("notify", "mobile_app_example_phone", {"message": "M", "data": 3}),
+                                      ("notify", "send_message", {"entity_id": "Not An Id", "message": "M"}),
+                                      ("tts", "speak", {"entity_id": "tts.x", "media_player_entity_id": None, "message": "M"}),
+                                      ("tts", "speak", {"entity_id": "tts.x", "media_player_entity_id": "media_player.example_desk",
+                                                        "message": "M", "options": 3}),
+                                      ("tts", "speak", {"entity_id": "tts.x", "media_player_entity_id": "media_player.example_desk",
+                                                        "message": "M", "cache": {}}),
+                                      ("persistent_notification", "dismiss", {"notification_id": []}),
+                                      ("persistent_notification", "create", {"message": ["M"]})):
+            with self.assertRaises(ha_stubs.ServiceDataInvalid, msg=f"{domain}.{service} {data}"):
                 await self.hass.services.async_call(domain, service, data)
         self.assertEqual(self.calls(), [])
+
+    async def test_the_services_stand_in_accepts_what_home_assistant_coerces(self):
+        """V9 (pass 8, R40): cv.string turns a number into text, so HA accepts it; so must the stand-in."""
+        await self.hass.services.async_call("persistent_notification", "create", {"message": 5})
+        await self.hass.services.async_call("notify", "send_message", {"entity_id": "notify.example_watch", "message": 5})
+        await self.hass.services.async_call("tts", "speak", {"entity_id": "tts.x", "media_player_entity_id": "media_player.example_desk",
+                                                             "message": "M", "cache": "false", "options": {}})
+        self.assertEqual(len(self.calls()), 3)
 
     async def test_the_selector_stand_in_refuses_a_mode_that_does_not_exist(self):
         selector = sys.modules["homeassistant.helpers.selector"]

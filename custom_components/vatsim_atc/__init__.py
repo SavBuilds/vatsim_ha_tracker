@@ -13,11 +13,12 @@ from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.start import async_at_started
 
 from .const import DOMAIN, USER_AGENT, engine_args, signal_for
 from .alerts import AlertManager
 from .host import Tracker
-from .issues import IssueReporter, push_record_store
+from .issues import IssueReporter, async_remove_push_record
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,7 +66,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: VatsimConfigEntry) -> bo
     tracker.alerts = alerts
     # Platforms first: the ATIS airport text entity restores its value before the engine reads it.
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    alerts.start()
+    # Listening starts once Home Assistant has started (at once on a reload): the select and the
+    # switches import an upgrading user's package settings then, and must do it first.
+    entry.async_on_unload(async_at_started(hass, alerts.async_started))
     entry.async_on_unload(alerts.stop)
     tracker.start()
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
@@ -104,6 +107,10 @@ async def _async_options_updated(hass: HomeAssistant, entry: VatsimConfigEntry) 
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: VatsimConfigEntry) -> bool:
+    reporter = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if reporter is not None:
+        # Written now rather than a second later: a reload straight after reads the file.
+        await reporter.async_flush()
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
         # Blocking: it waits for a poll in progress, at most one download timeout.
@@ -123,7 +130,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: VatsimConfigEntry) -> N
             tracker.alerts.stop()                              # safe to call twice
         await hass.async_add_executor_job(tracker.shutdown)   # returns at once if already stopped
     # The record of pushed repairs belongs to this entry only.
-    await push_record_store(hass, entry.entry_id).async_remove()
+    await async_remove_push_record(hass, entry.entry_id)
     path = _last_aircraft_file(hass, entry.entry_id)
 
     def remove() -> None:

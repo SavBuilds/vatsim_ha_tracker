@@ -5,6 +5,7 @@ real Home Assistant. Only loading it in Home Assistant shows that."""
 import asyncio
 import enum
 import functools
+import re
 import sys
 import types
 
@@ -170,16 +171,66 @@ class ServiceDataInvalid(Exception):
 
 
 _TARGET = {"entity_id", "device_id", "area_id", "floor_id", "label_id"}
-# (required, optional) keys, from the schemas in Home Assistant 2026.11.3: notify/const.py
-# NOTIFY_SERVICE_SCHEMA (legacy notify actions), notify/services.py (send_message, an entity
-# action), tts/services.py (speak, an entity action), persistent_notification/services.py.
+# Home Assistant's valid_entity_id (core.py).
+_ENTITY_ID = re.compile(r"^(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)$")
+
+
+def _string(value):
+    """cv.string (config_validation.py, 2026.11.3): None, a list or a dict is refused; anything
+    else, a number included, becomes text."""
+    if value is None or isinstance(value, (list, dict)):
+        raise ServiceDataInvalid(f"expected a string, got {value!r}")
+    return str(value)
+
+
+def _boolean(value):
+    """cv.boolean: a bool, a number, or one of the usual words."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str) and value.lower().strip() in ("1", "true", "yes", "on", "enable", "0", "false", "no", "off", "disable"):
+        return value.lower().strip() in ("1", "true", "yes", "on", "enable")
+    raise ServiceDataInvalid(f"expected a boolean, got {value!r}")
+
+
+def _dict(value):
+    if not isinstance(value, dict):
+        raise ServiceDataInvalid(f"expected a dictionary, got {value!r}")
+    return value
+
+
+def _entity_ids(value):
+    """cv.comp_entity_ids: one entity id or a list, each a valid id (or 'all')."""
+    items = value.split(",") if isinstance(value, str) else value
+    if not isinstance(items, list) or not items:
+        raise ServiceDataInvalid(f"expected entity ids, got {value!r}")
+    out = []
+    for item in items:
+        if not isinstance(item, str) or not (item.strip().lower() == "all" or _ENTITY_ID.match(item.strip().lower())):
+            raise ServiceDataInvalid(f"not an entity id: {item!r}")
+        out.append(item.strip().lower())
+    return out
+
+
+def _ensure_list_of_strings(value):
+    items = value if isinstance(value, list) else [value]
+    return [_string(item) for item in items]
+
+
+_T = {"entity_id": _entity_ids, "device_id": _ensure_list_of_strings, "area_id": _ensure_list_of_strings,
+      "floor_id": _ensure_list_of_strings, "label_id": _ensure_list_of_strings}
+# (required, optional) keys with each key's validator, from the schemas in Home Assistant 2026.11.3:
+# notify/const.py NOTIFY_SERVICE_SCHEMA (legacy notify actions), notify/services.py (send_message,
+# an entity action), tts/services.py (speak, an entity action), persistent_notification/services.py.
 _SCHEMAS = {
-    ("notify", "send_message"): ({"message"}, {"title"} | _TARGET),
-    ("tts", "speak"): ({"media_player_entity_id", "message"}, {"cache", "language", "options"} | _TARGET),
-    ("persistent_notification", "create"): ({"message"}, {"title", "notification_id"}),
-    ("persistent_notification", "dismiss"): ({"notification_id"}, set()),
+    ("notify", "send_message"): ({"message": _string}, {"title": _string, **_T}),
+    ("tts", "speak"): ({"media_player_entity_id": _entity_ids, "message": _string},
+                       {"cache": _boolean, "language": _string, "options": _dict, **_T}),
+    ("persistent_notification", "create"): ({"message": _string}, {"title": _string, "notification_id": _string}),
+    ("persistent_notification", "dismiss"): ({"notification_id": _string}, {}),
 }
-_LEGACY_NOTIFY = ({"message"}, {"title", "target", "data"})
+_LEGACY_NOTIFY = ({"message": _string}, {"title": _string, "target": _ensure_list_of_strings, "data": _dict})
 
 
 class Services:
@@ -202,11 +253,14 @@ class Services:
             raise ServiceNotFound(domain, service)
         data = dict(service_data or {})
         required, optional = schema
-        if not required <= set(data) or set(data) - required - optional:
+        if not set(required) <= set(data) or set(data) - set(required) - set(optional):
             raise ServiceDataInvalid(f"{domain}.{service}: {sorted(data)}")
-        for key in ("message", "title"):
-            if key in data and not isinstance(data[key], str):
-                raise ServiceDataInvalid(f"{domain}.{service}: {key} is not text")
+        validators = {**required, **optional}
+        try:
+            for key, value in data.items():
+                validators[key](value)      # raises as the schema would; coercion is not recorded
+        except ServiceDataInvalid as err:
+            raise ServiceDataInvalid(f"{domain}.{service}: {err}") from None
         self.calls.append((domain, service, data))
         if (domain, service) in self.failing:
             raise self.failing[(domain, service)]
@@ -313,25 +367,47 @@ def install():
 
     class Store:
         """helpers/storage.py Store, kept in hass.storage so a second reporter on the same hass
-        (a reload or a restart) reads what the first wrote. async_delay_save writes at once."""
+        (a reload or a restart) reads what the first wrote. As in Home Assistant, a delayed save
+        is pending on this instance: it is written after the delay (scaled by
+        hass.storage_delay_scale, so tests stay fast), it is returned by this instance's
+        async_load meanwhile, and only this instance's async_save or async_remove cancels it.
+        Another instance for the same key can neither see nor cancel it (pass 8, R37/R39)."""
 
         def __init__(self, hass, version, key, private=False, *, atomic_writes=False, encoder=None,
                      minor_version=1, read_only=False, serialize_in_event_loop=True, max_readable_version=None):
             assert isinstance(version, int) and isinstance(key, str) and key
             self.hass, self.key = hass, key
+            self._pending, self._timer = None, None
+
+        def _cancel(self):
+            if self._timer is not None:
+                self._timer.cancel()
+            self._pending, self._timer = None, None
 
         async def async_load(self):
+            if self._pending is not None:
+                return self._pending()
             if self.key in self.hass.storage_broken:
                 raise ValueError("unreadable")
             return self.hass.storage.get(self.key)
 
         async def async_save(self, data):
+            self._cancel()
             self.hass.storage[self.key] = data
 
         def async_delay_save(self, data_func, delay=0):
-            self.hass.storage[self.key] = data_func()
+            self._cancel()
+            self._pending = data_func
+
+            def write():
+                self.hass.storage[self.key] = data_func()
+                self._pending, self._timer = None, None
+
+            scale = getattr(self.hass, "storage_delay_scale", 0.01)
+            self._timer = asyncio.get_running_loop().call_later(delay * scale, write)
 
         async def async_remove(self):
+            self._cancel()
             self.hass.storage.pop(self.key, None)
 
     _module("homeassistant.helpers.storage", Store=Store)

@@ -7,8 +7,14 @@ speaker, the entity that holds speech) and makes the service calls.
 A call that fails is logged and remembered, never raised: one dead speaker must not stop the
 rest. What is remembered is reported as a repair by issues.py, so a failure is not silent.
 
-Announcements go one at a time, and everything sent runs as a task of the config entry, so
-unloading the entry or stopping Home Assistant cancels a delivery still under way.
+Announcements go one at a time: each waits until the service calls of the one before have
+returned. A TTS call returns once the player has been told to play, not when it has finished,
+so a player may still cut off speech that is playing. At most one announcement of each kind
+waits; a newer one replaces it. A service call that does not answer within CALL_TIMEOUT_SECONDS
+is given up and reported, so one stuck speaker cannot hold up everything after it.
+
+Everything sent, the test button included, runs as a task of the config entry, so unloading
+the entry or stopping Home Assistant cancels a delivery still under way.
 """
 from __future__ import annotations
 
@@ -34,6 +40,9 @@ _LOGGER = logging.getLogger(__name__)
 
 TEST = "test"
 SPEECH_HELD_NOTICE = "vatsim_speech_held"
+# A notify or TTS call normally returns in well under a second. One that has not answered in a
+# minute is treated as failed, so it releases the queue and is reported as a delivery repair.
+CALL_TIMEOUT_SECONDS = 60
 
 
 class AlertManager:
@@ -52,6 +61,11 @@ class AlertManager:
         # Text of the last push or speech call that failed, until a later one works.
         self.push_error: Optional[str] = None
         self.speech_error: Optional[str] = None
+        # The speech-held notice, kept apart so its recovery cannot clear a speaker's failure.
+        self.notice_error: Optional[str] = None
+        # A push or speech has worked since start: evidence for the problem watch that an
+        # earlier delivery failure is over (core/problems.py, ProblemWatch.healthy).
+        self.delivered = False
         self._previous: Dict[str, Any] = {}
         self._unsubscribe: List[Callable[[], None]] = []
         self._cancel_confirm: Optional[Callable[[], None]] = None
@@ -60,8 +74,20 @@ class AlertManager:
         self._lock = asyncio.Lock()
         self._tasks: Set["asyncio.Task[Any]"] = set()
         self._stopped = False
+        # The newest message of each kind still waiting for its turn, and the kinds that have a
+        # task waiting for the lock. Bounds the queue at one per kind.
+        self._pending: Dict[str, Tuple[Tuple[str, str], Optional[str]]] = {}
+        self._waiting: Set[str] = set()
 
     # ---- lifecycle -------------------------------------------------------------------------
+
+    @callback
+    def async_started(self, _hass: HomeAssistant) -> None:
+        """Start once Home Assistant has started. The alert mode select and the switches carry
+        an upgrading user's package settings over at that moment (select.py, switch.py), and
+        they are registered first, so no alert goes out on the defaults before them."""
+        if not self._stopped:
+            self.start()
 
     @callback
     def start(self) -> None:
@@ -131,15 +157,40 @@ class AlertManager:
     @callback
     def _send(self, kind: str, message: Optional[Tuple[str, str]]) -> None:
         if message is not None and self.enabled.get(kind, True):
-            self._spawn(self._deliver(kind, message), kind)
+            self._queue(kind, message)
 
-    async def _deliver(self, kind: str, message: Tuple[str, str]) -> None:
-        async with self._lock:
-            # Read again now that it is this alert's turn: the switch, the mode or the flight
-            # may have changed while an earlier announcement played.
-            if not self.enabled.get(kind, True) or not rules.still_due(kind, self._tracker.published):
-                return
-            await self.async_announce(message[0], message[1], self.mode)
+    @callback
+    def _queue(self, kind: str, message: Tuple[str, str], mode: Optional[str] = None) -> None:
+        if self._stopped:
+            return
+        # A newer message replaces one of the same kind still waiting: after a stall only the
+        # latest next-controller or ATIS change is worth saying.
+        self._pending[kind] = (message, mode)
+        if kind not in self._waiting:
+            self._waiting.add(kind)
+            self._spawn(self._deliver(kind), kind)
+
+    async def _deliver(self, kind: str) -> None:
+        turn = False
+        try:
+            async with self._lock:
+                turn = True
+                self._waiting.discard(kind)
+                item = self._pending.pop(kind, None)
+                if item is None or self._stopped:
+                    return
+                message, mode = item
+                if mode is not None:            # the test button: its own mode, no switch
+                    await self.async_announce(message[0], message[1], mode)
+                    return
+                # Read again now that it is this alert's turn: the switch, the mode or the
+                # flight may have changed while an earlier announcement played.
+                if not self.enabled.get(kind, True) or not rules.still_due(kind, self._tracker.published):
+                    return
+                await self.async_announce(message[0], message[1], self.mode)
+        finally:
+            if not turn:                        # cancelled while waiting
+                self._waiting.discard(kind)
 
     # ---- sending -----------------------------------------------------------------------------
 
@@ -152,15 +203,17 @@ class AlertManager:
 
     def problem_inputs(self) -> Mapping[str, Any]:
         """What core/problems.py needs from here."""
-        errors = [e for e in (self.push_error, self.speech_error) if e]
-        return {"gate": self.gate(), "delivery_error": "; ".join(errors) or None}
+        errors = [e for e in (self.push_error, self.speech_error, self.notice_error) if e]
+        return {"gate": self.gate(), "delivery_error": "; ".join(errors) or None,
+                "delivery_ok": self.delivered and not errors}
 
     async def async_test(self) -> None:
         """The test button: a push and speech whatever the alert mode is, so the whole path
-        can be checked without a flight. The speaker switches and the hold entity still apply."""
-        async with self._lock:
-            await self.async_announce("VATSIM test alert", "This is a test of the VATSIM alerts.",
-                                      rules.MODE_PUSH_AND_SPEAKER)
+        can be checked without a flight. The speaker switches and the hold entity still apply.
+        Queued as a task of the entry like any alert: it waits its turn, at most one waits,
+        and unloading or stopping cancels it. The press itself returns at once."""
+        self._queue(TEST, ("VATSIM test alert", "This is a test of the VATSIM alerts."),
+                    rules.MODE_PUSH_AND_SPEAKER)
 
     def _unusable(self, entity_id: str) -> Optional[str]:
         """Why a call to this entity would deliver nothing, or None. Home Assistant leaves an
@@ -188,10 +241,9 @@ class AlertManager:
             error = await self._call("persistent_notification", "create", {
                 "notification_id": SPEECH_HELD_NOTICE, "title": "VATSIM speech held",
                 "message": f"{gate[0]} is {gate_state}, so VATSIM speech was skipped: {message}"})
-            if error:
-                # This notice is the only word that speech was skipped, so its failure is a
-                # speech failure. Nothing below clears it: the hold stops every speaker.
-                self.speech_error = f"speech-held notice: {error}"[:300]
+            # This notice is the only word that speech was skipped, so its failure is a
+            # delivery failure. Its own field: a notice that works again clears it, and only it.
+            self.notice_error = f"speech-held notice: {error}"[:300] if error else None
         if not speech or not players:
             return
         failed: List[str] = []
@@ -212,9 +264,13 @@ class AlertManager:
             self.speech_error = "; ".join(failed)[:300]
         elif spoken:
             self.speech_error = None
+            self.delivered = True
 
     async def async_push(self, title: str, message: str, tag: Optional[str], clears: bool,
-                         skip_sidebar: bool = False) -> None:
+                         skip_sidebar: bool = False) -> bool:
+        """True when at least one target took the push. A legacy notify action that swallows its
+        own error (mobile_app does, for a phone it cannot reach) still counts: Home Assistant
+        gives no way to tell."""
         failed: List[str] = []
         sent = 0
         for target in self.notify_targets:
@@ -245,23 +301,35 @@ class AlertManager:
             self.push_error = "; ".join(failed)[:300]
         elif sent and clears:
             self.push_error = None
+        if sent and not failed:
+            self.delivered = True
+        return sent > len(failed)
 
     @callback
-    def problem_raised(self, key: str) -> None:
+    def problem_raised(self, key: str, pushed: Callable[[str], None]) -> None:
         """Called by the issue reporter when a repair is first raised. Sent whatever the alert
         mode is: switching alerts off must never hide a fault. The sidebar notice is skipped,
-        because the repair is already on screen there."""
+        because the repair is already on screen there. pushed(key) is called only once a
+        target took it, so with pushes off, or a push that failed or was cancelled, the reporter
+        does not record it as pushed and the next raise pushes it."""
         if not self.push_repairs:
             return
+        self._spawn(self._push_repair(key, pushed), f"repair {key}")
+
+    async def _push_repair(self, key: str, pushed: Callable[[str], None]) -> None:
         title = PUSH_TITLES.get(key, "VATSIM tracker problem")
-        self._spawn(self.async_push(
-            title, "Open Settings > System > Repairs for what to check.", tag=f"vatsim_{key}",
-            clears=False, skip_sidebar=True), f"repair {key}")
+        if await self.async_push(title, "Open Settings > System > Repairs for what to check.",
+                                 tag=f"vatsim_{key}", clears=False, skip_sidebar=True):
+            pushed(key)
 
     async def _call(self, domain: str, service: str, data: Dict[str, Any]) -> Optional[str]:
         """Make one service call. Returns the error text, or None when it worked."""
         try:
-            await self._hass.services.async_call(domain, service, data, blocking=True)
+            async with asyncio.timeout(CALL_TIMEOUT_SECONDS):
+                await self._hass.services.async_call(domain, service, data, blocking=True)
+        except TimeoutError:
+            _LOGGER.warning("VATSIM alert: %s.%s gave no answer in %s s", domain, service, CALL_TIMEOUT_SECONDS)
+            return f"no answer within {CALL_TIMEOUT_SECONDS} s"
         except Exception as err:  # whatever the other integration raised
             _LOGGER.warning("VATSIM alert: %s.%s failed: %s", domain, service, err)
             return f"{type(err).__name__}: {err}"[:200]

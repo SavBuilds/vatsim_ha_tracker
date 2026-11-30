@@ -14,7 +14,7 @@ suspended does not count toward a hold either.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 # Seconds a condition must hold before it is reported.
 HOLD_FEED_UNREACHABLE = 600
@@ -98,6 +98,10 @@ class ProblemWatch:
         self._success_seen: Tuple[float, float] = (0.0, started)   # (last_success_ts, when it changed)
         self._active: Dict[str, Dict[str, str]] = {}
         self._quiet_before = False
+        # Problems seen to be fixed in the last evaluate(): not merely "not raised yet" (a hold
+        # still running looks the same), but positive evidence, such as a download that worked
+        # or data that loaded. A record of an earlier push is let go only on this evidence.
+        self.healthy: Set[str] = set()
 
     def _held(self, key: str, condition: bool, now: float, hold: float) -> bool:
         if not condition:
@@ -119,6 +123,7 @@ class ProblemWatch:
         (entity id, its state) when an entity holds speech, and "delivery_error" is the text
         of the last push or speech call that failed, until one works again.
         """
+        self.healthy = set()
         outside = self._outside(now, alerts or {})
         quiet_for = now - (last_health_check if last_health_check is not None else self._started)
         quiet, quiet_before = quiet_for > STALLED_SECONDS, self._quiet_before
@@ -137,6 +142,7 @@ class ProblemWatch:
             return outside                # nothing published yet, and still inside the grace time
         _state, attrs = health
         active: Dict[str, Dict[str, str]] = {}
+        self.healthy.add(TRACKER_STALLED)  # the engine is reporting its health again
 
         last_success = _number(attrs.get("last_success_ts"))
         failures = _number(attrs.get("consecutive_failures"))
@@ -146,6 +152,10 @@ class ProblemWatch:
         # change, not by subtracting a wall-clock timestamp.
         if last_success != self._success_seen[0]:
             self._success_seen = (last_success, now)
+        if last_success > 0:
+            self.healthy.add(FEED_UNREACHABLE)
+            if self._success_seen[1] > self._started:
+                self.healthy.add(FEED_STALE)   # a download that worked since this start
         limit = STALE_CONNECTED_SECONDS if pilot_connected else STALE_IDLE_SECONDS
         if last_success > 0 and now - self._success_seen[1] > limit:
             active[FEED_STALE] = {}
@@ -153,6 +163,8 @@ class ProblemWatch:
         if self._held(PROCESSING_ERROR, attrs.get("timestamp_status") == "processing_error", now,
                       HOLD_PROCESSING_ERROR):
             active[PROCESSING_ERROR] = {}
+        if attrs.get("timestamp_status") == "ok":
+            self.healthy.add(PROCESSING_ERROR)
 
         geometry = attrs.get("geometry_status")
         geometry_error = _text(attrs.get("last_geometry_refresh_error"), "")
@@ -162,6 +174,8 @@ class ProblemWatch:
         slow = self._held(BOUNDARIES_NOT_LOADED + "_slow", missing, now, HOLD_STILL_LOADING)
         if failed or slow:
             active[BOUNDARIES_NOT_LOADED] = {"error": geometry_error or "no error was recorded"}
+        if geometry == "ready":
+            self.healthy.add(BOUNDARIES_NOT_LOADED)
 
         navdata = attrs.get("navdata_status")
         navdata_error = _text(attrs.get("last_navdata_refresh_error"), "")
@@ -173,6 +187,10 @@ class ProblemWatch:
         failed = self._held(NAVDATA_NOT_LOADED, broken, now, HOLD_NAVDATA)
         slow = self._held(NAVDATA_NOT_LOADED + "_slow", navdata == "configured_but_unloaded", now,
                           HOLD_STILL_LOADING)
+        if navdata in ("active", "expired", "disabled") and not broken:
+            self.healthy.add(NAVDATA_NOT_LOADED)
+        if navdata in ("active", "disabled"):
+            self.healthy.add(NAVDATA_EXPIRED)
         if failed or slow:
             active[NAVDATA_NOT_LOADED] = {
                 "status": _text(navdata, "unknown"),
@@ -183,9 +201,14 @@ class ProblemWatch:
                 "valid_until": _text(attrs.get("navdata_valid_until"), "an unknown date")}
         if self._held(METAR_FAILING, attrs.get("metar_status") == "error", now, HOLD_METAR):
             active[METAR_FAILING] = {"error": _text(attrs.get("last_metar_error"), "no error was recorded")}
+        # idle and pending prove nothing: no lookup was wanted, or none has finished.
+        if attrs.get("metar_status") in ("ok", "not_found", "disabled"):
+            self.healthy.add(METAR_FAILING)
         restore_error = _text(attrs.get("last_aircraft_restore_error"), "")
         if restore_error:
             active[POSITION_NOT_RESTORED] = {"error": restore_error}
+        else:
+            self.healthy.add(POSITION_NOT_RESTORED)   # the restore runs before the first publish
         self._active = active
         return {**active, **outside}
 
@@ -197,18 +220,24 @@ class ProblemWatch:
         broken = gate is not None and gate[1] not in ("on", "off")
         if self._held(MUTE_GATE_UNAVAILABLE, broken, now, HOLD_MUTE_GATE):
             found[MUTE_GATE_UNAVAILABLE] = {"entity": _text(gate[0], "unknown"), "state": _text(gate[1], "missing")}
+        elif not broken and alerts:
+            self.healthy.add(MUTE_GATE_UNAVAILABLE)
         delivery_error = _text(alerts.get("delivery_error"), "")
         if delivery_error:
             found[ALERT_DELIVERY_FAILED] = {"error": delivery_error}
+        elif alerts.get("delivery_ok"):
+            # No error since start proves nothing when nothing was sent; a delivery that worked does.
+            self.healthy.add(ALERT_DELIVERY_FAILED)
         return found
 
 
 # A repair already pushed is not pushed again when a reload or restart raises it again: the
 # issues are not persistent, so without a record every reload re-announces a lasting fault.
-# A key carried over from before the start is kept only until it is raised again, or until
-# this long after the start, longer than the longest hold: a fault fixed while Home Assistant
-# was down must not silence the next one.
-PUSH_RECORD_CARRY_SECONDS = HOLD_STILL_LOADING + 300
+# A key carried over from before the start is kept until it is raised again (the same fault,
+# not pushed) or until the fault is seen to be fixed (ProblemWatch.healthy; the next one is
+# new and is pushed). A hold that starts late cannot outlast it. This limit is only for a
+# problem never seen either way, such as speech never tried: after it, a fault is pushed again.
+PUSH_RECORD_CARRY_SECONDS = 6 * 3600
 
 
 class PushRecord:
@@ -235,6 +264,14 @@ class PushRecord:
         self._carried.discard(key)
         self._live.discard(key)
         return changed
+
+    def seen_fixed(self, key: str) -> bool:
+        """A carried problem was seen to be fixed before it was raised in this run: the next
+        time it is a new fault. True when the stored keys changed."""
+        if key in self._carried:
+            self._carried.discard(key)
+            return True
+        return False
 
     def expire(self, now: float) -> bool:
         if self._carried and now - self._started >= PUSH_RECORD_CARRY_SECONDS:
