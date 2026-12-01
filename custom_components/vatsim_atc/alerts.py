@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from functools import partial
 from typing import Any, Callable, Coroutine, Dict, List, Mapping, Optional, Set, Tuple
 
@@ -30,7 +31,7 @@ from homeassistant.helpers.event import async_call_later
 
 from .const import (
     CONF_MUTE_GATE, CONF_NOTIFY_TARGETS, CONF_PUSH_REPAIRS, CONF_SPEAKERS, CONF_TTS_ENTITY,
-    DEFAULT_NOTIFY_TARGETS, ENTITY_TARGET_PREFIX, SERVICE_TARGET_PREFIX, SIDEBAR_TARGET, signal_for,
+    DEFAULT_NOTIFY_TARGETS, DOMAIN, ENTITY_TARGET_PREFIX, SERVICE_TARGET_PREFIX, SIDEBAR_TARGET, signal_for,
 )
 from .core import alerts as rules
 from .core.problems import PUSH_TITLES
@@ -43,6 +44,17 @@ SPEECH_HELD_NOTICE = "vatsim_speech_held"
 # A notify or TTS call normally returns in well under a second. One that has not answered in a
 # minute is treated as failed, so it releases the queue and is reported as a delivery repair.
 CALL_TIMEOUT_SECONDS = 60
+# What a stopped sender had last acted on, per entry, for the sender a reload makes next. The
+# new tracker publishes from nothing, so without this a reload announces the controller you
+# already heard about (review pass 12, R50). Older than this, it no longer says what you heard.
+BASELINES = f"{DOMAIN}_alert_baselines"
+BASELINE_MAX_AGE_SECONDS = 600.0
+
+
+@callback
+def forget_baseline(hass: HomeAssistant, entry_id: str) -> None:
+    """For a removed entry: nothing will read it."""
+    hass.data.get(BASELINES, {}).pop(entry_id, None)
 
 
 class AlertManager:
@@ -74,7 +86,22 @@ class AlertManager:
         # one before it (a reload). Empty at a full startup, where nothing has been announced
         # yet and everything published before start() is replayed (pass 9, R45). Home
         # Assistant is "running" from CoreState.starting on (core.py, is_running).
-        self._baseline: Dict[str, Any] = dict(tracker.published) if hass.is_running else {}
+        carried = hass.data.get(BASELINES, {}).pop(entry.entry_id, None)
+        # The next controller already announced before a reload. The new tracker warms up
+        # through states that name no one (too little history yet) before it names that
+        # controller again, and the rule would read that as a new one; until it names someone,
+        # the same name is not announced again.
+        self._carried_next: Optional[str] = None
+        # The same for coverage: the controller who was covering you before the reload.
+        self._carried_coverage: Optional[str] = None
+        if not hass.is_running:
+            self._baseline: Dict[str, Any] = {}
+        elif carried is not None and time.monotonic() - carried[0] <= BASELINE_MAX_AGE_SECONDS:
+            self._baseline = dict(carried[1])
+            self._carried_next = rules.next_controller_named(self._baseline.get(rules.NEXT_SECTOR))
+            self._carried_coverage = rules.covering_controller(self._baseline.get(rules.COVERAGE))
+        else:
+            self._baseline = dict(tracker.published)
         self._previous: Dict[str, Any] = {}
         self._unsubscribe: List[Callable[[], None]] = []
         self._cancel_confirm: Optional[Callable[[], None]] = None
@@ -117,6 +144,10 @@ class AlertManager:
     def stop(self) -> None:
         """Stop listening and cancel anything still being sent. Runs on unload, on removal and
         when Home Assistant stops. Safe to call twice."""
+        if not self._stopped and self._unsubscribe:
+            # Started and listening: hand what it acted on to the sender a reload makes next.
+            self._hass.data.setdefault(BASELINES, {})[self._entry.entry_id] = (
+                time.monotonic(), dict(self._previous))
         self._stopped = True
         for unsubscribe in self._unsubscribe:
             unsubscribe()
@@ -149,6 +180,13 @@ class AlertManager:
             return                      # two publishes close together: the first call saw both
         self._previous[source] = new
         if source == rules.COVERAGE:
+            if self._carried_coverage is not None:
+                covering = rules.covering_controller(new)
+                if covering is None:
+                    return                      # still warming up: not covered by anyone yet
+                carried, self._carried_coverage = self._carried_coverage, None
+                if covering == carried:
+                    return                      # the controller who was there before the reload
             # The switch is read at the change as well as when the wait is over, as the
             # automation's condition did: a change while the alert is off is not announced.
             if rules.controller_online_started(old, new) and self.enabled.get(rules.CONTROLLER_ONLINE, True):
@@ -158,6 +196,13 @@ class AlertManager:
                 self._cancel_confirm = async_call_later(
                     self._hass, rules.CONTROLLER_ONLINE_CONFIRM_SECONDS, self._confirm_controller_online)
         elif source == rules.NEXT_SECTOR:
+            if self._carried_next is not None:
+                named = rules.next_controller_named(new)
+                if named is None:
+                    return                      # still warming up: nothing named either way
+                carried, self._carried_next = self._carried_next, None
+                if named == carried:
+                    return                      # the one announced before the reload
             self._send(rules.NEXT_CONTROLLER, rules.next_controller_message(old, new))
         elif source == rules.DESTINATION:
             pilot = published.get(rules.PILOT_CONNECTED, (None, {}))[0]

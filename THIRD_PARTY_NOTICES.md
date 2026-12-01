@@ -8,7 +8,7 @@ at run time from its publisher, or supplied by you from your own licensed copy.
 
 | Source | What the integration reads | Terms |
 |---|---|---|
-| VATSIM data feed, `https://data.vatsim.net/v3/vatsim-data.json` | Your own pilot record, online controllers, ATIS | Public feed, no key. Use is subject to the VATSIM User Agreement. The feed regenerates about every 15 seconds; the integration polls about every 18. |
+| VATSIM data feed, `https://data.vatsim.net/v3/vatsim-data.json` | Your own pilot record, online controllers, ATIS | Public feed, no key. Use is subject to the VATSIM User Agreement. The feed regenerates about every 15 seconds; the integration fetches it every 15 seconds, timed to just after each update, and never more often. |
 | VAT-Spy Client Data Update Project, `github.com/vatsimnetwork/vatspy-data-project` (`Boundaries.geojson`, `VATSpy.dat`) | FIR / CTR / FSS boundaries and callsign prefixes | CC BY-SA 4.0 |
 | natTrak, `https://nattrak.vatsim.net/api/tracks` | North Atlantic Tracks in force | VATSIM service; no separate licence is published for the API |
 | VATSIM METAR service, `https://metar.vatsim.net/` | One airport's METAR, when it has no ATIS online | VATSIM service |

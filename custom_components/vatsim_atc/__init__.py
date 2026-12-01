@@ -16,7 +16,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.start import async_at_started
 
 from .const import DOMAIN, USER_AGENT, engine_args, signal_for
-from .alerts import AlertManager
+from .alerts import AlertManager, forget_baseline
 from .host import Tracker
 from .issues import IssueReporter, async_remove_push_record
 
@@ -129,8 +129,9 @@ async def async_remove_entry(hass: HomeAssistant, entry: VatsimConfigEntry) -> N
         if getattr(tracker, "alerts", None) is not None:
             tracker.alerts.stop()                              # safe to call twice
         await hass.async_add_executor_job(tracker.shutdown)   # returns at once if already stopped
-    # The record of pushed repairs belongs to this entry only.
+    # The record of pushed repairs belongs to this entry only, as does the alert baseline.
     await async_remove_push_record(hass, entry.entry_id)
+    forget_baseline(hass, entry.entry_id)
     path = _last_aircraft_file(hass, entry.entry_id)
 
     def remove() -> None:

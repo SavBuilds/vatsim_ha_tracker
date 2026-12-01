@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable, Optional, Sequence
+from typing import Iterable, Optional, Sequence, Tuple
 
 # Mean Earth radius (6371.0088 km) in nautical miles.
 EARTH_RADIUS_NM = 3440.0695
@@ -141,16 +141,45 @@ def boundary_from_geojson(geometry: Optional[dict]) -> Optional[Boundary]:
 
 
 def first_crossing(boundary: Boundary, start: Coord, end: Coord) -> Optional[Coord]:
-    """Where the segment start -> end first meets the boundary's outline, nearest to start. None if it does not."""
+    """Where the segment start -> end first meets the boundary's outline, nearest to start. None if it does not.
+
+    A segment whose ends are more than 180 degrees of longitude apart crosses the antimeridian:
+    taken as drawn it would run the long way round the globe. Its end is unwrapped by 360 degrees
+    so it runs the short way, and the boundary is tested as drawn and shifted 360 degrees each way,
+    so an outline on either side of the line is met (review pass 12, R57)."""
     (px, py), (qx, qy) = start, end
+    offsets: Tuple[float, ...] = (0.0,)
+    if abs(qx - px) > 180.0:
+        qx += -360.0 if qx > px else 360.0
+        offsets = (0.0, 360.0, -360.0)
+    best: Optional[float] = None
+    for offset in offsets:
+        t = _first_crossing_t(boundary, px, py, qx, qy, offset)
+        if t is not None and (best is None or t < best):
+            best = t
+    if best is None:
+        return None
+    x = px + best * (qx - px)
+    if x > 180.0:
+        x -= 360.0
+    elif x < -180.0:
+        x += 360.0
+    return x, py + best * (qy - py)
+
+
+def _first_crossing_t(boundary: Boundary, px: float, py: float, qx: float, qy: float,
+                      offset: float) -> Optional[float]:
+    """The smallest t in [0, 1] where start + t * (end - start) meets the outline shifted by
+    offset degrees of longitude, or None."""
     rx, ry = qx - px, qy - py
     sx0, sx1, sy0, sy1 = min(px, qx), max(px, qx), min(py, qy), max(py, qy)
     bx0, by0, bx1, by1 = boundary.bbox
-    if sx1 < bx0 or sx0 > bx1 or sy1 < by0 or sy0 > by1:
+    if sx1 < bx0 + offset or sx0 > bx1 + offset or sy1 < by0 or sy0 > by1:
         return None
     best: Optional[float] = None
     for ring in boundary.rings():
         for (ax, ay), (bx, by) in zip(ring, ring[1:]):
+            ax, bx = ax + offset, bx + offset
             if max(ax, bx) < sx0 or min(ax, bx) > sx1 or max(ay, by) < sy0 or min(ay, by) > sy1:
                 continue
             ex, ey = bx - ax, by - ay
@@ -161,9 +190,7 @@ def first_crossing(boundary: Boundary, start: Coord, end: Coord) -> Optional[Coo
             u = ((ax - px) * ry - (ay - py) * rx) / denom
             if 0.0 <= t <= 1.0 and 0.0 <= u <= 1.0 and (best is None or t < best):
                 best = t
-    if best is None:
-        return None
-    return px + best * rx, py + best * ry
+    return best
 
 
 def simplify_ring(ring: Ring, tolerance: float) -> Ring:

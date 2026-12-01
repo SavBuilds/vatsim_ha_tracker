@@ -83,9 +83,14 @@ def _parts(state: State) -> Tuple[Any, Mapping[str, Any]]:
 
 def controller_online_started(old: State, new: State) -> bool:
     """Coverage has just become controlled. The engine marks a position restored after a
-    restart as "restored", so this is not true for a controller who was already there."""
-    _, before = _parts(old)
-    _, after = _parts(new)
+    restart as "restored", so this is not true for a controller who was already there. Nor
+    after a reload, whose new tracker reports "became_controlled" for the controller that was
+    already covering you (review pass 12, R50)."""
+    before_state, before = _parts(old)
+    state, after = _parts(new)
+    if before_state == "on" and state == "on" \
+            and before.get("controller_callsign") == after.get("controller_callsign"):
+        return False
     return after.get("last_change_reason") == "became_controlled" \
         and before.get("last_change_reason") != "became_controlled"
 
@@ -97,6 +102,26 @@ def controller_online_message(coverage: State) -> Optional[Message]:
     if state != "on" or callsign in _NO_CALLSIGN:
         return None
     return "VATSIM ATC Online", f"Attention. ATC is now online: {callsign}."
+
+
+def covering_controller(state: State) -> Optional[str]:
+    """The controller a coverage state says is covering you, or None."""
+    if state is None:
+        return None
+    value, attrs = _parts(state)
+    callsign = attrs.get("controller_callsign")
+    return callsign if value == "on" and callsign not in _NO_CALLSIGN else None
+
+
+def next_controller_named(state: State) -> Optional[str]:
+    """The controller a next-sector state names, or None for one that names no one."""
+    if state is None:
+        return None
+    value, attrs = _parts(state)
+    callsign = attrs.get("controller_callsign")
+    if value in _NEXT_SECTOR_QUIET or callsign in _NO_CALLSIGN:
+        return None
+    return callsign
 
 
 def next_controller_message(old: State, new: State) -> Optional[Message]:

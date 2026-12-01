@@ -21,6 +21,7 @@ HOLD_FEED_UNREACHABLE = 600
 HOLD_PROCESSING_ERROR = 300
 HOLD_BOUNDARIES = 300
 HOLD_NAVDATA = 300
+HOLD_APPROACH_BOUNDARIES = 300
 # A first load that is still running and has reported no error is not a failure yet. Large
 # files on a slow disk can take minutes, so that case waits much longer.
 HOLD_STILL_LOADING = 1800
@@ -47,6 +48,7 @@ FEED_STALE = "feed_stale"
 TRACKER_STALLED = "tracker_stalled"
 PROCESSING_ERROR = "processing_error"
 BOUNDARIES_NOT_LOADED = "boundaries_not_loaded"
+APPROACH_BOUNDARIES_NOT_LOADED = "approach_boundaries_not_loaded"
 NAVDATA_NOT_LOADED = "navdata_not_loaded"
 NAVDATA_EXPIRED = "navdata_expired"
 METAR_FAILING = "metar_failing"
@@ -55,7 +57,7 @@ MUTE_GATE_UNAVAILABLE = "mute_gate_unavailable"
 ALERT_DELIVERY_FAILED = "alert_delivery_failed"
 
 ALL = (FEED_UNREACHABLE, FEED_STALE, TRACKER_STALLED, PROCESSING_ERROR, BOUNDARIES_NOT_LOADED,
-       NAVDATA_NOT_LOADED, NAVDATA_EXPIRED, METAR_FAILING, POSITION_NOT_RESTORED, MUTE_GATE_UNAVAILABLE,
+       APPROACH_BOUNDARIES_NOT_LOADED, NAVDATA_NOT_LOADED, NAVDATA_EXPIRED, METAR_FAILING, POSITION_NOT_RESTORED, MUTE_GATE_UNAVAILABLE,
        ALERT_DELIVERY_FAILED)
 # What a push for each problem says. The full text is in the repair itself.
 PUSH_TITLES = {
@@ -64,6 +66,7 @@ PUSH_TITLES = {
     TRACKER_STALLED: "VATSIM tracker has stopped",
     PROCESSING_ERROR: "VATSIM tracker cannot process the feed",
     BOUNDARIES_NOT_LOADED: "VATSIM sector boundaries are not loaded",
+    APPROACH_BOUNDARIES_NOT_LOADED: "VATSIM approach boundaries are not loaded",
     NAVDATA_NOT_LOADED: "VATSIM navigation data did not load",
     NAVDATA_EXPIRED: "VATSIM navigation data has expired",
     METAR_FAILING: "VATSIM METAR lookups are failing",
@@ -176,6 +179,17 @@ class ProblemWatch:
             active[BOUNDARIES_NOT_LOADED] = {"error": geometry_error or "no error was recorded"}
         if geometry == "ready":
             self.healthy.add(BOUNDARIES_NOT_LOADED)
+
+        # The approach file is set but gave nothing while the centre boundaries loaded: the
+        # engine runs on without approach and departure coverage, and says so only here
+        # (review pass 12, R52). Not loaded at all is boundaries_not_loaded's case.
+        app_dep = attrs.get("app_dep_status")
+        if self._held(APPROACH_BOUNDARIES_NOT_LOADED, app_dep == "configured_but_empty", now,
+                      HOLD_APPROACH_BOUNDARIES):
+            active[APPROACH_BOUNDARIES_NOT_LOADED] = {
+                "error": _text(attrs.get("last_simaware_error"), "no error was recorded")}
+        if app_dep in ("active", "disabled"):
+            self.healthy.add(APPROACH_BOUNDARIES_NOT_LOADED)
 
         navdata = attrs.get("navdata_status")
         navdata_error = _text(attrs.get("last_navdata_refresh_error"), "")

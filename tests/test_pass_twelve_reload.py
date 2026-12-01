@@ -1,0 +1,132 @@
+"""Review pass 12, R50: a reload repeated the flight alerts. Driven through a real unload and
+setup with the real tracker underneath (the stand-ins of test_glue_with_stubs.py), not with a
+tracker that already holds states, which is how the earlier test missed it. Fails on 39d743c."""
+import asyncio
+import os
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import ha_stubs  # noqa: E402
+import scenario as a  # noqa: E402
+from test_glue_with_stubs import DISPATCHER, _Hass, const, engine, integration, until  # noqa: E402
+
+
+class Reload(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.makedirs(os.path.join(self.tmp.name, ".storage"))
+        self.hass = _Hass(asyncio.get_running_loop(), self.tmp.name)
+        self._jitter, engine.POLL_JITTER_SECONDS = engine.POLL_JITTER_SECONDS, 0.0
+        self._args = const.engine_args
+        integration.engine_args = lambda data, options: {
+            **self._args(data, options), "vatspy_boundaries_url": a.BOUNDARIES_URL,
+            "vatspy_dat_url": a.DAT_URL, "poll_interval_seconds": 0.15}
+        self.entry = ha_stubs.ConfigEntry("entry1", {"vatsim_cid": "1234567"}, {"metar_fallback": False})
+        self.assertTrue(await integration.async_setup_entry(self.hass, self.entry))
+
+    async def asyncTearDown(self):
+        await self.unload()
+        engine.POLL_JITTER_SECONDS = self._jitter
+        integration.engine_args = self._args
+        self.tmp.cleanup()
+
+    def announced(self, text):
+        return [c for c in self.hass.services.calls
+                if c[:2] == ("notify", "persistent_notification") and text in str((c[2] or {}).get("message", ""))]
+
+    async def unload(self):
+        """As Home Assistant does it: the integration's unload, then the entry's unload callbacks."""
+        await integration.async_unload_entry(self.hass, self.entry)
+        await self.entry.run_unload()
+        DISPATCHER.targets.clear()
+
+    async def reload(self):
+        await self.unload()
+        self.assertTrue(await integration.async_setup_entry(self.hass, self.entry))
+
+    async def test_a_reload_does_not_repeat_the_next_controller_or_restart_the_online_wait(self):
+        self.assertTrue(await until(lambda: len(self.announced("Next likely controller: ZZB_CTR")) == 1))
+        self.assertEqual(len(self.hass.later), 1)        # the controller-online wait, running
+        await self.reload()
+        tracker = self.entry.runtime_data
+        self.assertTrue(await until(lambda: (tracker.published.get("sensor.vatsim_next_sector") or (None, {}))[1]
+                                    .get("controller_callsign") == "ZZB_CTR"))
+        await asyncio.sleep(1.0)                         # several polls on the new tracker
+        self.assertEqual(len(self.announced("Next likely controller: ZZB_CTR")), 1)   # 39d743c: 2
+        self.assertEqual(self.hass.later, [])            # 39d743c: a second wait for the same controller
+
+    async def test_an_old_baseline_is_ignored_and_removal_forgets_it(self):  # guard
+        alerts_mod = sys.modules["custom_components.vatsim_atc.alerts"]
+        self.assertTrue(await until(lambda: len(self.announced("Next likely controller: ZZB_CTR")) == 1))
+        await self.unload()
+        stamp, previous = self.hass.data[alerts_mod.BASELINES]["entry1"]
+        self.hass.data[alerts_mod.BASELINES]["entry1"] = (stamp - alerts_mod.BASELINE_MAX_AGE_SECONDS - 1, previous)
+        self.assertTrue(await integration.async_setup_entry(self.hass, self.entry))
+        # Too old to say what you heard: the next controller is announced again.
+        self.assertTrue(await until(lambda: len(self.announced("Next likely controller: ZZB_CTR")) == 2))
+        await self.unload()
+        self.assertIn("entry1", self.hass.data[alerts_mod.BASELINES])
+        await integration.async_remove_entry(self.hass, self.entry)
+        self.assertNotIn("entry1", self.hass.data[alerts_mod.BASELINES])
+        self.assertTrue(await integration.async_setup_entry(self.hass, self.entry))   # for tearDown
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+from test_alerts_with_stubs import Base, alerts_mod, rules as alert_rules  # noqa: E402
+
+
+class CarriedBaseline(Base):
+    """The same rules at the sender, quicker: a new sender made on a running Home Assistant with
+    what the previous one acted on."""
+
+    async def reloaded(self, coverage_cs="ZZA_CTR", next_cs="ZZB_CTR"):
+        previous = {
+            alert_rules.COVERAGE: ("on", {"controller_callsign": coverage_cs, "last_change_reason": "controller_changed"}),
+            alert_rules.NEXT_SECTOR: ("differs", {"controller_callsign": next_cs}),
+            alert_rules.DESTINATION: None,
+        }
+        self.alerts.stop()
+        self.hass.data[alerts_mod.BASELINES] = {"entry1": (alerts_mod.time.monotonic(), previous)}
+        self.tracker.published = {}
+        self.alerts = alerts_mod.AlertManager(self.hass, self.entry, self.tracker)
+        self.alerts.async_started(self.hass)
+
+    def next_messages(self):
+        return [c[2]["message"] for c in self.calls("notify") if c[1] == "mobile_app_example_phone"]
+
+    async def test_after_warming_up_a_different_next_controller_is_announced(self):
+        await self.reloaded()
+        self.publish(alert_rules.NEXT_SECTOR, "skipped_insufficient_history", controller_callsign=None)
+        self.publish(alert_rules.NEXT_SECTOR, "differs", controller_callsign="ZZC_CTR")
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.next_messages(), ["Heads up. Next likely controller: ZZC_CTR."])
+
+    async def test_after_warming_up_the_same_next_controller_is_not_announced(self):
+        await self.reloaded()
+        self.publish(alert_rules.NEXT_SECTOR, "skipped_insufficient_history", controller_callsign=None)
+        self.publish(alert_rules.NEXT_SECTOR, "differs", controller_callsign="ZZB_CTR")
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.next_messages(), [])
+        # Once something has been named again, the ordinary rule is back.
+        self.publish(alert_rules.NEXT_SECTOR, "differs", controller_callsign="ZZC_CTR")
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.next_messages(), ["Heads up. Next likely controller: ZZC_CTR."])
+
+    async def test_a_different_covering_controller_after_a_reload_starts_the_wait(self):
+        await self.reloaded()
+        self.publish(alert_rules.COVERAGE, "off", controller_callsign=None, last_change_reason="initial_uncontrolled")
+        self.assertEqual(self.hass.later, [])
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZD_CTR", last_change_reason="became_controlled")
+        self.assertEqual(len(self.hass.later), 1)
+
+    async def test_the_same_covering_controller_after_a_reload_starts_no_wait(self):
+        await self.reloaded()
+        self.publish(alert_rules.COVERAGE, "off", controller_callsign=None, last_change_reason="initial_uncontrolled")
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZA_CTR", last_change_reason="became_controlled")
+        self.assertEqual(self.hass.later, [])

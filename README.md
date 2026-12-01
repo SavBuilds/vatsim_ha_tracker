@@ -6,11 +6,7 @@ It is a custom integration: one install, one setup dialog that asks for your VAT
 
 Needs Home Assistant 2026.10 or later.
 
-**Status: beta (2.0.0b11).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
-
-![The dashboard in flight](docs/images/dashboard_main.png)
-
-*Captured in flight on the author's install. The callsign is replaced with a placeholder; nothing else is altered. The ATIS card here shows a METAR, which the dashboard file in this release does not draw yet.*
+**Status: beta (2.0.0b16).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
 
 ---
 
@@ -42,7 +38,7 @@ Needs Home Assistant 2026.10 or later.
 
 **Health**
 - One diagnostic sensor reports feed age, the state of boundaries, navigation data and NAT tracks, the navigation data cycle and its expiry, and the last errors. Everything fails soft and says so there.
-- Problems you should know about are raised as **Repairs** (Settings > System > Repairs) with no setup: the feed cannot be reached or has gone stale, the tracker has stopped, sector boundaries or navigation data did not load, navigation data has expired, METAR lookups keep failing, an alert could not be delivered. Each one says what to check and clears itself when the problem is gone.
+- Problems you should know about are raised as **Repairs** (Settings > System > Repairs) with no setup: the feed cannot be reached or has gone stale, the tracker has stopped, sector boundaries, approach boundaries or navigation data did not load, navigation data has expired, METAR lookups keep failing, an alert could not be delivered. Each one says what to check and clears itself when the problem is gone.
 
 **Alerts**
 - Pushed and spoken, with no YAML: a controller came online covering you, the next controller ahead changed, the ATIS letter changed. See "Alerts" below.
@@ -153,7 +149,7 @@ Alerts are part of the integration. There is nothing to copy and no YAML to edit
 
 ## Troubleshooting
 
-- **A repair named "VATSIM ..." appeared.** Open it: it says what is wrong and what to check, and it disappears by itself once fixed. Each is raised after a delay, so a slow start or one missed download raises nothing: feed not reachable since start 10 minutes; feed not updating 3 minutes while you are connected and 15 otherwise; tracker stopped 5 minutes; processing, boundary and navigation data failures 5 minutes after the failure, or 30 minutes for a first load that is still running; expired navigation data on the second day after the cycle's last day. The delays are counted from when the integration first notices the condition, and it checks every 30 seconds, so a repair can appear up to a minute later than these figures. Reloading the integration clears its repairs, and any that still apply come back after the same delay: something that reloads it every few minutes, such as a "self-healing" automation, keeps the ones that have a delay from ever appearing.
+- **A repair named "VATSIM ..." appeared.** Open it: it says what is wrong and what to check, and it disappears by itself once fixed. Each is raised after a delay, so a slow start or one missed download raises nothing: feed not reachable since start 10 minutes; feed not updating 3 minutes while you are connected and 15 otherwise; tracker stopped 5 minutes; processing, boundary, approach boundary and navigation data failures 5 minutes after the failure, or 30 minutes for a first load that is still running; expired navigation data on the second day after the cycle's last day. The delays are counted from when the integration first notices the condition, and it checks every 30 seconds, so a repair can appear up to a minute later than these figures. Reloading the integration clears its repairs, and any that still apply come back after the same delay: something that reloads it every few minutes, such as a "self-healing" automation, keeps the ones that have a delay from ever appearing.
 - **Feed health is not `healthy`.** Open the entity: the attributes name what is wrong and carry the last error text.
 - **No route line.** `navdata_status` on the feed health sensor says whether navigation data is `active`, `disabled` (no folder set), `configured_but_empty` (the folder holds none of the four files) or `expired`.
 - **An approach controller alone reads as uncontrolled.** `app_dep_status` is not `active`: no SimAware file is set, or it could not be read.

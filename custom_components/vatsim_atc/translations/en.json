@@ -151,6 +151,10 @@
       "title": "VATSIM sector boundaries are not loaded",
       "description": "The tracker has no usable sector boundaries, so ATC coverage reads as uncontrolled and the coverage and lookahead alerts cannot fire. It retries every 5 minutes. This is reported 5 minutes after a load fails, or after 30 minutes if a load is still running.\n\nLast error: {error}\n\nThe boundaries come from the VAT-Spy Client Data Update Project on GitHub. Check that Home Assistant can reach raw.githubusercontent.com.\n\nThis clears by itself when a download succeeds."
     },
+    "approach_boundaries_not_loaded": {
+      "title": "VATSIM approach boundaries are not loaded",
+      "description": "A SimAware approach boundaries file is set, but it gave no usable boundaries while the centre boundaries loaded, so approach and departure coverage is off.\n\nLast error: {error}\n\nCheck the path under the integration's Configure button, as Home Assistant sees it, for example /config/vatsim/simaware/TRACONBoundaries.geojson. The file is read again every few minutes, and this clears by itself once it loads."
+    },
     "navdata_not_loaded": {
       "title": "VATSIM navigation data did not load",
       "description": "A navigation data folder is set, but the last load failed, was incomplete, or has not finished after 30 minutes (status: {status}). The filed route line may be missing, incomplete or drawn from older data.\n\nLast error: {error}\n\nCheck the folder under the integration's Configure button. It needs the X-Plane 12 files earth_fix.dat, earth_nav.dat, earth_awy.dat and earth_aptmeta.dat, and the path must be as Home Assistant sees it, for example /config/vatsim/navdata.\n\nThis clears by itself when the data loads; changed files are noticed within the hour."

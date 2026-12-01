@@ -136,6 +136,7 @@ class StartBaseline(Base):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.alerts.stop()                                          # each test makes its own
+        alerts_mod.forget_baseline(self.hass, "entry1")             # and none is carried over
 
     def make(self, running, tracker=None):
         tracker = tracker or self.tracker

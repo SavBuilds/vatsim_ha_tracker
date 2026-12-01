@@ -722,6 +722,7 @@ class VatsimAtcEngine:
         self._geometry_version_counter = 0
         self._resolved_ctr_cache: Dict[Tuple[int, str, str], Optional["CtrFeature"]] = {}
         self._last_geometry_refresh_error: Optional[str] = None
+        self._last_simaware_error: Optional[str] = None
         self._last_geometry_refresh_error_ts: Optional[float] = None
         # time.monotonic() of the last health check that ran to its end. Read from another
         # thread by the host's problem reporter; a plain float, so the read is safe.
@@ -740,7 +741,7 @@ class VatsimAtcEngine:
         self._nat_version_counter = 0
         self._last_nat_refresh_error: Optional[str] = None
         self._last_nat_refresh_error_ts: Optional[float] = None
-        self._last_route_key: Optional[Tuple[str, str, str]] = None
+        self._last_route_key: Optional[Tuple[str, str, str, bool]] = None
         self._last_route_published: Optional[Tuple] = None
         self._destination_in_range = False
         self._last_destination_published: Optional[Tuple] = None
@@ -831,8 +832,42 @@ class VatsimAtcEngine:
         if self._geometry is None:
             self.log("Boundaries not loaded; retrying the load", level="INFO")
             self._start_geometry_worker("vatsim-geom-retry")
+        elif self.simaware_boundaries_path and not self._geometry.tracon_features:
+            # Centre boundaries loaded but the configured approach file gave nothing (missing,
+            # unreadable): retry that file alone, so a fixed file is picked up within minutes
+            # without downloading the centre boundaries again (review pass 12, R52).
+            self._start_simaware_worker("vatsim-simaware-retry")
         if self.navdata_path and self._navdata is None:
             self._start_navdata_worker("vatsim-navdata-retry")  # skips itself while a load is running
+
+    def _start_simaware_worker(self, name: str) -> None:
+        for attr in ("_geometry_thread", "_simaware_thread"):
+            thread = getattr(self, attr, None)
+            if thread is not None and thread.is_alive():
+                return      # a full load already reads the file, or this retry is still running
+        self._simaware_thread = self._start_loader_thread(self._load_simaware_worker, name)
+
+    def _load_simaware_worker(self) -> None:
+        try:
+            self._simaware_load_issue_count = 0
+            features = self._fetch_and_parse_simaware()
+        except Exception as exc:
+            if getattr(exc, "kind", "") == "Stopped":
+                return
+            self._last_simaware_error = f"{type(exc).__name__}: {exc}"[:300]
+            return
+        if features:
+            self.run_in(self._apply_simaware_features, 0, features=tuple(features),
+                        issues=self._simaware_load_issue_count)
+
+    def _apply_simaware_features(self, kwargs) -> None:
+        if self._geometry is None:
+            return      # a full load will read the file itself
+        self._geometry_version_counter += 1
+        self._geometry = replace(self._geometry, version=self._geometry_version_counter,
+                                 tracon_features=kwargs["features"],
+                                 simaware_load_issue_count=kwargs["issues"])
+        self.log(f"Approach boundaries loaded on retry ({len(kwargs['features'])} features)", level="INFO")
 
     def _load_geometry_worker(self) -> None:
         try:
@@ -1002,6 +1037,9 @@ class VatsimAtcEngine:
         return {prefix: tuple(ids) for prefix, ids in prefix_to_boundary_ids.items()}
 
     def _fetch_and_parse_simaware(self) -> List[TraconFeature]:
+        # Why the configured file gave no features, for the approach-boundaries repair. Set on
+        # the loader thread; a single assignment, read on the loop.
+        self._last_simaware_error = None
         if not self.simaware_boundaries_path:
             self.log("No simaware_boundaries_path configured; running in "
                      "CTR/FSS-only mode (APP/DEP coverage disabled)", level="INFO")
@@ -1009,6 +1047,7 @@ class VatsimAtcEngine:
 
         path = self.simaware_boundaries_path
         if not os.path.exists(path):
+            self._last_simaware_error = "the configured path does not exist"
             self.log(f"simaware_boundaries_path '{path}' does not exist; "
                      f"running in CTR/FSS-only mode this cycle (fail-soft)", level="WARNING")
             return []
@@ -1016,6 +1055,7 @@ class VatsimAtcEngine:
         if os.path.isdir(path):
             file_paths = sorted(glob.glob(os.path.join(path, "*.geojson")))
             if not file_paths:
+                self._last_simaware_error = "the configured folder has no .geojson files"
                 self.log(f"No *.geojson files found under '{path}'; "
                          f"running in CTR/FSS-only mode", level="WARNING")
         else:
@@ -1028,6 +1068,7 @@ class VatsimAtcEngine:
                     document = json.load(f)
             except Exception as exc:
                 self._simaware_load_issue_count += 1
+                self._last_simaware_error = f"{os.path.basename(file_path)}: {type(exc).__name__}: {exc}"[:300]
                 self.log(f"Failed to read/parse SimAware file '{file_path}': {exc}; "
                          f"skipping (fail-soft)", level="WARNING")
                 continue
@@ -1226,6 +1267,15 @@ class VatsimAtcEngine:
                      f"until the next scheduled refresh", level="WARNING")
             return
 
+        previous = self._navdata
+        if not fix_coords and previous is not None and previous.fix_coords:
+            # Files that exist but parse to nothing (empty, or cut short while being replaced)
+            # are a failed refresh, not new data: keep what works and report it (pass 12, R53).
+            self._last_navdata_refresh_error = "the refresh found no usable fixes; the previous data is kept"
+            self._last_navdata_refresh_error_ts = time.time()
+            self.log("Navdata refresh found no usable fixes; keeping the previous snapshot "
+                     f"(version={previous.version})", level="WARNING")
+            return
         self._navdata_version_counter += 1
         snapshot = NavDataSnapshot(
             version=self._navdata_version_counter,
@@ -1775,6 +1825,7 @@ class VatsimAtcEngine:
             ),
             "runtime_unresolved_controller_count": self._runtime_unresolved_controller_count,
             "app_dep_status": self._compute_app_dep_status(),
+            "last_simaware_error": self._last_simaware_error,
             "geometry_snapshot_version": self._geometry.version if self._geometry else None,
             "geometry_loaded_at": self._geometry.loaded_at if self._geometry else None,
             "geometry_age_seconds": round(geometry_age, 1) if geometry_age is not None else None,
@@ -2545,6 +2596,9 @@ class VatsimAtcEngine:
         raw_key = identity.as_tuple() if identity else (Mode.CURRENT.value, None, None)
         should_publish = force or self._current_debounce.offer(raw_key)
         if not should_publish:
+            if (coverage is not None and self._current_debounce.published == raw_key
+                    and self._last_current_published is not None and self._last_current_published[0]):
+                self._refresh_current_details(coverage)
             return
 
         is_on = coverage is not None
@@ -2574,6 +2628,7 @@ class VatsimAtcEngine:
         if snapshot == self._last_current_published and not force:
             return
         self._last_current_published = snapshot
+        self._last_current_geometry = coverage.geometry if coverage else None
         self.log(f"Publishing current coverage: on={is_on} reason={reason} "
                  f"controller={attrs['controller_callsign']} polygon={attrs['polygon_id']}",
                  level="INFO")
@@ -2582,6 +2637,23 @@ class VatsimAtcEngine:
             state="on" if is_on else "off",
             attributes=attrs,
         )
+
+    def _refresh_current_details(self, coverage: ResolvedCoverage) -> None:
+        """The same controller on the same sector, already published: a new frequency or a
+        reloaded boundary still has to reach the entity. The reason is kept as it was, so no
+        alert reads this as a new controller (review pass 12, R51)."""
+        attrs = dict(self._last_current_published[1])
+        attrs["frequency"] = coverage.frequency
+        attrs["mode"] = coverage.facility
+        # The outline is serialised only when the geometry object changed (a boundary reload).
+        if coverage.geometry is not getattr(self, "_last_current_geometry", None):
+            attrs["boundary_geojson"] = self._geometry_to_geojson_str(coverage.geometry)
+            self._last_current_geometry = coverage.geometry
+        snapshot = (True, tuple(sorted(attrs.items())))
+        if snapshot == self._last_current_published:
+            return
+        self._last_current_published = snapshot
+        self.set_state("binary_sensor.vatsim_atc_coverage", state="on", attributes=attrs)
 
     # ---- Next-sector resolution and publishing ----------------------------
 
@@ -2830,7 +2902,8 @@ class VatsimAtcEngine:
         return None
 
     def _resolve_route_to_points(
-        self, route_str: str, navdata: NavDataSnapshot
+        self, route_str: str, navdata: NavDataSnapshot,
+        start_reference: Optional[Tuple[float, float]] = None,
     ) -> Tuple[List[Tuple[float, float]], int, int]:
         """Parses a free-text ICAO route string into an ordered list of
         (lat, lon) points. Returns (points, resolved_waypoint_count,
@@ -2869,7 +2942,9 @@ class VatsimAtcEngine:
         resolved_count = 0
         unresolved_count = 0
         last_ident: Optional[str] = None
-        last_point: Optional[Tuple[float, float]] = None
+        # Disambiguates the first fix too: a duplicated identifier is taken nearest the
+        # departure airport (or the aircraft), not wherever navdata lists it first (pass 12, R54).
+        last_point: Optional[Tuple[float, float]] = start_reference
         pending_airway: Optional[str] = None
 
         for token in tokens:
@@ -2919,6 +2994,14 @@ class VatsimAtcEngine:
 
         return points, resolved_count, unresolved_count
 
+    @staticmethod
+    def _pilot_coord(pilot: dict) -> Optional[Tuple[float, float]]:
+        try:
+            lat, lon = float(pilot.get("latitude")), float(pilot.get("longitude"))
+        except (TypeError, ValueError):
+            return None
+        return (lat, lon) if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0 else None
+
     def _maybe_publish_route(self, pilot: dict) -> None:
         """Checks the pilot's OWN filed flight plan (sourced entirely from
         the VATSIM feed - see module docstring) and republishes the route
@@ -2927,7 +3010,9 @@ class VatsimAtcEngine:
         route_str = (flight_plan.get("route") or "").strip()
         departure = flight_plan.get("departure")
         arrival = flight_plan.get("arrival")
-        route_key = (route_str, departure or "", arrival or "")
+        # NAT validity is part of the key: tracks that expire with no new snapshot must still
+        # drop out of a route drawn while they were in force (review pass 12, R55).
+        route_key = (route_str, departure or "", arrival or "", self._compute_nat_track_status() == "active")
 
         if route_key == self._last_route_key:
             return
@@ -2946,12 +3031,14 @@ class VatsimAtcEngine:
             )
             return
 
-        points, resolved_count, unresolved_count = self._resolve_route_to_points(route_str, navdata)
-
+        aircraft = self._pilot_coord(pilot)
         departure_coord = (
-            self._nearest_coord_for_ident(navdata.airport_coords, departure.upper(), points[0] if points else None)
+            self._nearest_coord_for_ident(navdata.airport_coords, departure.upper(), aircraft)
             if departure else None
         )
+        points, resolved_count, unresolved_count = self._resolve_route_to_points(
+            route_str, navdata, start_reference=departure_coord or aircraft)
+
         arrival_coord = (
             self._nearest_coord_for_ident(navdata.airport_coords, arrival.upper(), points[-1] if points else None)
             if arrival else None
@@ -3064,7 +3151,7 @@ class VatsimAtcEngine:
             if now - basis <= METAR_MAX_AGE_SECONDS:
                 out.update({
                     "weather_source": entry["source"],
-                    "metar_text": entry["raw"],
+                    "metar_text": self._cap_feed_text(entry["raw"]),   # as ATIS and route text (R58)
                     "metar_source": entry["source"],
                     "metar_observed_at": (datetime.fromtimestamp(entry["observed_ts"], timezone.utc).isoformat()
                                           if entry.get("observed_ts") else None),
@@ -3086,7 +3173,10 @@ class VatsimAtcEngine:
                 line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
                 # The service answers 200 with an empty body for a station it does not have.
                 if line and icao in line.split()[:2]:
-                    result.update(source="metar_vatsim", raw=line)
+                    observed = parse_metar_obs_time(line, datetime.now(timezone.utc))
+                    # Too old to be shown is no report: ask the fallback instead (pass 12, R56).
+                    if observed is None or time.time() - observed <= METAR_MAX_AGE_SECONDS:
+                        result.update(source="metar_vatsim", raw=line, observed_ts=observed)
             except (FetchError, ValueError) as exc:
                 errors.append(f"vatsim: {getattr(exc, 'kind', type(exc).__name__)}: {exc}")
             if result["raw"] is None:
@@ -3105,9 +3195,14 @@ class VatsimAtcEngine:
                             result["flight_category"] = cat
                 except (FetchError, ValueError) as exc:
                     errors.append(f"awc: {getattr(exc, 'kind', type(exc).__name__)}: {exc}")
+            if result["raw"] is not None and result["observed_ts"] is None:
+                result["observed_ts"] = parse_metar_obs_time(result["raw"], datetime.now(timezone.utc))
+            if (result["observed_ts"] is not None
+                    and time.time() - result["observed_ts"] > METAR_MAX_AGE_SECONDS):
+                # The fallback's latest is also too old to show (a closed station): "ok" with
+                # nothing displayed would contradict itself, so it counts as no report (R56).
+                result.update(source=None, raw=None, observed_ts=None, flight_category=None)
             if result["raw"] is not None:
-                if result["observed_ts"] is None:
-                    result["observed_ts"] = parse_metar_obs_time(result["raw"], datetime.now(timezone.utc))
                 if result["flight_category"] is None:
                     result["flight_category"] = metar_flight_category(result["raw"])
             elif errors:
