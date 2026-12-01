@@ -231,7 +231,8 @@ class TargetSchemas(unittest.TestCase):
         self.accepts(ids, " notify.example_watch , tts.example_engine",
                      ["notify.example_watch", "tts.example_engine"])
         self.accepts(ids, ["Notify.Example_Watch"], ["notify.example_watch"])
-        for value in (["all"], "all,notify.example_watch", [" notify.example_watch"], " none ", None, 5, [None]):
+        self.accepts(ids, None, "none")                             # probatio's Lower (pass 10, R49)
+        for value in (["all"], "all,notify.example_watch", [" notify.example_watch"], " none ", 5, [None]):
             self.refuses(ids, value)                                # f8978d9 took the first three
 
     def test_device_area_floor_and_label_ids(self):

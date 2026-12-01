@@ -174,7 +174,9 @@ class ServiceDataInvalid(Exception):
 
 _TARGET = {"entity_id", "device_id", "area_id", "floor_id", "label_id"}
 # Home Assistant's valid_entity_id (core.py).
-_ENTITY_ID = re.compile(r"^(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)$")
+# core.py VALID_ENTITY_ID (2026.11.3, about line 185) ends in \Z: "$" would also match before a
+# trailing newline, which Home Assistant refuses (pass 10, R49).
+_ENTITY_ID = re.compile(r"^(?!.+__)(?!_)[\da-z_]+(?<!_)\.(?!_)[\da-z_]+(?<!_)\Z")
 
 
 def _string(value):
@@ -215,10 +217,10 @@ def _entity_ids(value):
     'all' or 'none' alone, in any case but not padded (probatio.Lower, taken here as
     voluptuous's str(value).lower()). Then cv.entity_ids: text is split at commas and each part
     stripped; a list is not stripped; an empty list passes. So ['all'] and 'all,x.y' are refused.
-    Text only in the first branch: voluptuous's Lower would turn None into 'none' and pass it;
-    probatio's was not read, so the stricter reading is kept and None is refused."""
-    if isinstance(value, str) and value.lower() in ("all", "none"):
-        return value.lower()
+    The first branch takes any value: probatio 0.13.0 (pinned at pyproject.toml line 85) Lower
+    is str(value).lower(), so None passes as 'none' (pass 10, R49, from the review's run)."""
+    if str(value).lower() in ("all", "none"):
+        return str(value).lower()
     if value is None:
         raise ServiceDataInvalid("Entity IDs cannot be None")
     if isinstance(value, str):

@@ -60,7 +60,9 @@ class AlertManager:
         self.speakers: Dict[str, bool] = {player: True for player in self.speaker_players}
         # Text of the last push or speech call that failed, until a later one works.
         self.push_error: Optional[str] = None
-        self.speech_error: Optional[str] = None
+        # One entry per speaker, so a run that stops part way (a hold) changes only the speakers
+        # it reached and the others keep their failure (pass 10, R48).
+        self.speech_errors: Dict[str, str] = {}
         # The speech-held notice, kept apart so its recovery cannot clear a speaker's failure.
         self.notice_error: Optional[str] = None
         # A push, and a speech, that worked since start: the evidence for the problem watch that
@@ -226,6 +228,10 @@ class AlertManager:
         return {"gate": self.gate(), "delivery_error": "; ".join(errors) or None,
                 "delivery_ok": push_ok and speech_ok and not errors}
 
+    @property
+    def speech_error(self) -> Optional[str]:
+        return "; ".join(self.speech_errors.values())[:300] or None
+
     @callback
     def _clear_notice_error(self) -> None:
         """The speech-held notice is sent only while the hold entity is broken, so once it reads
@@ -275,25 +281,27 @@ class AlertManager:
             self.notice_error = f"speech-held notice: {error}"[:300] if error else None
         if not speech or not players:
             return
-        failed: List[str] = []
-        spoken = 0
         for player in players:
-            # Checked again before every speaker: a hold that starts part way stops the rest.
+            # Checked again before every speaker: a hold that starts part way stops the rest,
+            # and the speakers not reached keep whatever they had (R48).
             now = self.gate()
             if rules.mute_gate_holds(now[1] if now else None):
-                break
+                return
             error = self._unusable(self.tts_entity) or self._unusable(player)
             if error is None:
                 error = await self._call("tts", "speak", {
                     "entity_id": self.tts_entity, "media_player_entity_id": player, "message": message})
-            spoken += 1
             if error:
-                failed.append(f"speech on {player}: {error}")
-        if failed:
-            self.speech_error = "; ".join(failed)[:300]
-        elif spoken:
-            self.speech_error = None
-            self.speech_ok = True
+                self.speech_errors[player] = f"speech on {player}: {error}"[:300]
+            else:
+                self.speech_errors.pop(player, None)
+        # Every speaker in use was reached. One switched off or removed since its failure is
+        # not in use, so its failure is dropped, as a full run always did.
+        for player in [p for p in self.speech_errors if p not in players]:
+            del self.speech_errors[player]
+        # A run that reached every speaker in use. Whether each worked is in speech_errors,
+        # which problem_inputs also requires to be empty.
+        self.speech_ok = True
 
     async def async_push(self, title: str, message: str, tag: Optional[str], clears: bool,
                          skip_sidebar: bool = False,
@@ -304,8 +312,10 @@ class AlertManager:
         the rest are tried, so a cancellation part way does not lose that fact (pass 9, R42)."""
         failed: List[str] = []
         sent = 0
+        skipped = False
         for target in self.notify_targets:
             if skip_sidebar and target == SIDEBAR_TARGET:
+                skipped = True
                 continue
             if target.startswith(SERVICE_TARGET_PREFIX):
                 service = target[len(SERVICE_TARGET_PREFIX):]
@@ -335,7 +345,9 @@ class AlertManager:
             self.push_error = "; ".join(failed)[:300]
         elif sent and clears:
             self.push_error = None
-        if sent and not failed:
+        # Evidence for every push target only when every one was tried: a repair push skips the
+        # sidebar, so it says nothing about a sidebar failure (pass 10, R47).
+        if sent and not failed and not skipped:
             self.push_ok = True
         return sent > len(failed)
 

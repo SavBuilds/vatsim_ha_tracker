@@ -652,7 +652,7 @@ class StandIns(Base):
                                       # V9 (pass 8, R40): each key's type, as HA's schemas check it.
                                       ("notify", "mobile_app_example_phone", {"message": "M", "data": 3}),
                                       ("notify", "send_message", {"entity_id": "Not An Id", "message": "M"}),
-                                      ("tts", "speak", {"entity_id": "tts.x", "media_player_entity_id": None, "message": "M"}),
+                                      ("tts", "speak", {"entity_id": "tts.x", "media_player_entity_id": [None], "message": "M"}),
                                       ("tts", "speak", {"entity_id": "tts.x", "media_player_entity_id": "media_player.example_desk",
                                                         "message": "M", "options": 3}),
                                       ("tts", "speak", {"entity_id": "tts.x", "media_player_entity_id": "media_player.example_desk",
@@ -666,10 +666,13 @@ class StandIns(Base):
     async def test_the_services_stand_in_accepts_what_home_assistant_coerces(self):
         """V9 (pass 8, R40): cv.string turns a number into text, so HA accepts it; so must the stand-in."""
         await self.hass.services.async_call("persistent_notification", "create", {"message": 5})
+        # tts/services.py (2026.11.3, line 33): cv.comp_entity_ids, whose probatio Lower makes None
+        # 'none' (pass 10, R49). The integration never sends it; the stand-in must still take it.
+        await self.hass.services.async_call("tts", "speak", {"entity_id": "tts.x", "media_player_entity_id": None, "message": "M"})
         await self.hass.services.async_call("notify", "send_message", {"entity_id": "notify.example_watch", "message": 5})
         await self.hass.services.async_call("tts", "speak", {"entity_id": "tts.x", "media_player_entity_id": "media_player.example_desk",
                                                              "message": "M", "cache": "false", "options": {}})
-        self.assertEqual(len(self.calls()), 3)
+        self.assertEqual(len(self.calls()), 4)
 
     async def test_the_selector_stand_in_refuses_a_mode_that_does_not_exist(self):
         selector = sys.modules["homeassistant.helpers.selector"]

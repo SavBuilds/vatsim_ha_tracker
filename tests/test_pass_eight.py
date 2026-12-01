@@ -110,7 +110,7 @@ class SpeechHeldNotice(Base):
 
     async def test_the_notice_failure_clears_when_the_notice_works_and_leaves_speech_alone(self):
         self.hass.states.set("binary_sensor.example_hold", "unavailable")
-        self.alerts.speech_error = "speech on media_player.example_desk: earlier"
+        self.alerts.speech_errors["media_player.example_desk"] = "speech on media_player.example_desk: earlier"
         self.hass.services.failing[("persistent_notification", "create")] = RuntimeError("down")
         await self.alerts.async_announce("T", "M.", rules.MODE_PUSH_AND_SPEAKER)
         self.assertIn("down", self.alerts.notice_error)
