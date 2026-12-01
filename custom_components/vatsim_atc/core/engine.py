@@ -44,6 +44,7 @@ from enum import Enum
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from .. import geo
+from . import polling
 
 
 class FetchError(Exception):
@@ -113,7 +114,9 @@ FACILITY_FSS = 1
 FACILITY_APP_DEP = 5
 FACILITY_CTR = 6
 
-DEFAULT_POLL_INTERVAL_SECONDS = 18
+# The feed is regenerated every 15 s and VATSIM asks for no faster polling. With the default,
+# each fetch is timed to just after the next snapshot appears (core/polling.py).
+DEFAULT_POLL_INTERVAL_SECONDS = 15
 DEFAULT_LOOKAHEAD_MINUTES = 10.0
 DEFAULT_MIN_GROUNDSPEED_KT = 30.0
 DEFAULT_ALTITUDE_HYSTERESIS_FT = 500.0
@@ -661,6 +664,9 @@ class VatsimAtcEngine:
             )
         self.vatsim_cid = str(raw_cid).strip()
         self.poll_interval = float(self.args.get("poll_interval_seconds", DEFAULT_POLL_INTERVAL_SECONDS))
+        self._feed_clock = polling.FeedClock(
+            regen_seconds=DEFAULT_EXPECTED_FEED_REGEN_SECONDS,
+            min_interval_seconds=max(self.poll_interval, polling.MIN_FETCH_INTERVAL_SECONDS))
         self.lookahead_minutes = float(self.args.get("lookahead_minutes", DEFAULT_LOOKAHEAD_MINUTES))
         self.min_groundspeed_kt = float(self.args.get("minimum_groundspeed_knots", DEFAULT_MIN_GROUNDSPEED_KT))
         self.altitude_hysteresis_ft = float(self.args.get("altitude_hysteresis_feet", DEFAULT_ALTITUDE_HYSTERESIS_FT))
@@ -1549,9 +1555,19 @@ class VatsimAtcEngine:
             self._poll_in_flight = False
 
     def _schedule_next_poll(self, delay_seconds: float) -> None:
-        jitter = random.uniform(-POLL_JITTER_SECONDS, POLL_JITTER_SECONDS)
+        # Jitter only adds: subtracting could fetch sooner than the 15 s VATSIM asks for.
+        jitter = random.uniform(0.0, POLL_JITTER_SECONDS)
         delay = max(1.0, delay_seconds + jitter)
         self.run_in(self._poll_cycle, delay)
+
+    def _schedule_after_fresh_feed(self) -> None:
+        """After a fetch that passed the freshness check: aim at the next snapshot. A poll
+        interval below the feed's own period (tests only; no option sets it) keeps the plain
+        timer, since aiming at a 15 s feed cannot be faster than 15 s."""
+        if self.poll_interval < DEFAULT_EXPECTED_FEED_REGEN_SECONDS:
+            self._schedule_next_poll(self.poll_interval)
+            return
+        self.run_in(self._poll_cycle, self._feed_clock.delay(time.time()))
 
     def _run_poll_cycle_body(self) -> None:
         now = time.time()
@@ -1619,6 +1635,7 @@ class VatsimAtcEngine:
         self._consecutive_feed_failures = 0
         self._backoff_seconds = self.poll_interval
         self._last_feed_success_ts = now
+        self._feed_clock.observe(feed_ts)
         self._runtime_unresolved_controller_count = 0
         atis_list = payload.get("atis")
         self._last_atis_list = atis_list if isinstance(atis_list, list) else []
@@ -1629,7 +1646,7 @@ class VatsimAtcEngine:
             if self._presence_state == PresenceState.ABSENT:
                 self._publish_destination_offline()
             self._publish_feed_health(FeedHealth.HEALTHY, now, feed_age=feed_age, timestamp_status="ok")
-            self._schedule_next_poll(self.poll_interval)
+            self._schedule_after_fresh_feed()
             return
 
         self._advance_presence_present(now)
@@ -1649,7 +1666,7 @@ class VatsimAtcEngine:
             self.log("Geometry not yet loaded; skipping coverage evaluation this cycle",
                      level="INFO")
             self._publish_feed_health(FeedHealth.HEALTHY, now, feed_age=feed_age, timestamp_status="ok")
-            self._schedule_next_poll(self.poll_interval)
+            self._schedule_after_fresh_feed()
             return
 
         controllers = self._filter_relevant_controllers(payload)
@@ -1671,7 +1688,7 @@ class VatsimAtcEngine:
 
         self._publish_feed_health(FeedHealth.HEALTHY, now, feed_age=feed_age, timestamp_status="ok")
 
-        self._schedule_next_poll(self.poll_interval)
+        self._schedule_after_fresh_feed()
 
     # ---- Feed fetch / freshness -------------------------------------------
 
@@ -1748,6 +1765,10 @@ class VatsimAtcEngine:
             "last_success_ts": self._last_feed_success_ts,
             "consecutive_failures": self._consecutive_feed_failures,
             "feed_age_seconds": round(feed_age, 1) if feed_age is not None else None,
+            # How long after a snapshot's timestamp the next fetch is aimed, and how many fetches
+            # came too early (returned the snapshot already seen): to measure the feed's delay.
+            "feed_fetch_aim_seconds": round(self._feed_clock.visible_after, 1),
+            "feed_repeat_fetches": self._feed_clock.repeats,
             "timestamp_status": timestamp_status,
             "simaware_load_issue_count": (
                 self._geometry.simaware_load_issue_count if self._geometry else 0

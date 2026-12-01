@@ -107,7 +107,7 @@ All belong to the device **VATSIM Tracker**. The ids below are the defaults.
 | `sensor.vatsim_tracker_flight_route` | state of the route line | `departure`, `arrival`, `resolved_waypoint_count`, `unresolved_token_count`, `route_geojson` |
 | `sensor.vatsim_tracker_session_track` | state of the track | `point_count`, `track_geojson` |
 | `sensor.vatsim_tracker_online_atc_boundaries` | number of controllers drawn | `all_boundaries_geojson` |
-| `sensor.vatsim_tracker_feed_health` (diagnostic) | `healthy`, `degraded` or `unavailable` | `geometry_status`, `navdata_status`, `navdata_cycle`, `navdata_valid_until`, `nat_track_status`, `feed_age_seconds`, and the last errors |
+| `sensor.vatsim_tracker_feed_health` (diagnostic) | `healthy`, `degraded` or `unavailable` | `geometry_status`, `navdata_status`, `navdata_cycle`, `navdata_valid_until`, `nat_track_status`, `feed_age_seconds`, `feed_fetch_aim_seconds` (how long after each feed update the next fetch is timed), and the last errors |
 | `text.vatsim_tracker_atis_airport` (configuration) | the pinned airport, blank for automatic | |
 
 Things worth knowing when you write automations:
@@ -164,7 +164,7 @@ Alerts are part of the integration. There is nothing to copy and no YAML to edit
 
 ## Data and privacy
 
-- **What it fetches**, about every 18 seconds while Home Assistant runs: the public VATSIM data feed. Periodically: the VAT-Spy boundary files and natTrak. On demand: a METAR from VATSIM, falling back to aviationweather.gov. Each request carries a User-Agent naming this project. Nothing is sent anywhere else.
+- **What it fetches**, every 15 seconds while Home Assistant runs, timed to just after each update of the public VATSIM data feed and never more often than VATSIM asks: the feed itself. Periodically: the VAT-Spy boundary files and natTrak. On demand: a METAR from VATSIM, falling back to aviationweather.gov. Each request carries a User-Agent naming this project. Nothing is sent anywhere else.
 - **What it stores**: your CID in the integration's configuration, and your aircraft's last position, callsign and CID in a file under `.storage`. The aircraft tracker's state, including callsign and position, goes into your Home Assistant database like any other entity.
 - **Your CID and callsign appear in entity attributes.** Remove them before sharing a screenshot. On VATSIM a callsign, a date and a route are enough to identify the account that flew it.
 - VAT-Spy and SimAware boundaries are CC BY-SA 4.0. If you publish a map drawn from them, credit those projects. See `THIRD_PARTY_NOTICES.md`.
