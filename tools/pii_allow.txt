@@ -14,3 +14,5 @@ apps/vatsim_atc_tracker/vatsim_atc_tracker.py	key-assignment	_published_tokens\.
 commit	email	^committer GitHub <noreply@github\.com> 
 tests/test_pass_eight.py	mobile_app	mobile_app_example_phone\b
 tests/test_pass_eight.py	media_player	media_player\.example_desk\b
+tests/test_pass_nine.py	mobile_app	mobile_app_example_phone\b
+tests/test_pass_nine.py	notify-target	notify\.example_watch\b

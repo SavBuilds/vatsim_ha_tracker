@@ -3,11 +3,13 @@ drive its setup on a plain PC. They are written from memory of the Home Assistan
 with these shows the integration is consistent with itself, NOT that it is correct against a
 real Home Assistant. Only loading it in Home Assistant shows that."""
 import asyncio
+import copy
 import enum
 import functools
 import re
 import sys
 import types
+from collections.abc import Iterable
 
 
 def _module(name, **members):
@@ -200,26 +202,54 @@ def _dict(value):
     return value
 
 
+def _entity_id(value):
+    """cv.entity_id (config_validation.py, 2026.11.3, line 316): cv.string, lowered, not stripped."""
+    text = _string(value).lower()
+    if not _ENTITY_ID.match(text):
+        raise ServiceDataInvalid(f"not an entity id: {value!r}")
+    return text
+
+
 def _entity_ids(value):
-    """cv.comp_entity_ids: one entity id or a list, each a valid id (or 'all')."""
-    items = value.split(",") if isinstance(value, str) else value
-    if not isinstance(items, list) or not items:
-        raise ServiceDataInvalid(f"expected entity ids, got {value!r}")
-    out = []
-    for item in items:
-        if not isinstance(item, str) or not (item.strip().lower() == "all" or _ENTITY_ID.match(item.strip().lower())):
-            raise ServiceDataInvalid(f"not an entity id: {item!r}")
-        out.append(item.strip().lower())
-    return out
+    """cv.comp_entity_ids (config_validation.py, 2026.11.3, lines 347 and 370). First the word
+    'all' or 'none' alone, in any case but not padded (probatio.Lower, taken here as
+    voluptuous's str(value).lower()). Then cv.entity_ids: text is split at commas and each part
+    stripped; a list is not stripped; an empty list passes. So ['all'] and 'all,x.y' are refused.
+    Text only in the first branch: voluptuous's Lower would turn None into 'none' and pass it;
+    probatio's was not read, so the stricter reading is kept and None is refused."""
+    if isinstance(value, str) and value.lower() in ("all", "none"):
+        return value.lower()
+    if value is None:
+        raise ServiceDataInvalid("Entity IDs cannot be None")
+    if isinstance(value, str):
+        return [_entity_id(part.strip()) for part in value.split(",")]
+    if not isinstance(value, Iterable):
+        raise ServiceDataInvalid(f"Entity IDs must be a string or a list, got {value!r}")
+    return [_entity_id(item) for item in value]
 
 
 def _ensure_list_of_strings(value):
+    """vol.All(cv.ensure_list, [cv.string]) (the legacy notify 'target'): coerces each item."""
     items = value if isinstance(value, list) else [value]
     return [_string(item) for item in items]
 
 
-_T = {"entity_id": _entity_ids, "device_id": _ensure_list_of_strings, "area_id": _ensure_list_of_strings,
-      "floor_id": _ensure_list_of_strings, "label_id": _ensure_list_of_strings}
+def _ids_or_none(value):
+    """ENTITY_SERVICE_FIELDS for device_id, area_id, floor_id and label_id (config_validation.py,
+    2026.11.3, line 1337): exactly 'none', or ensure_list then [str]. ensure_list makes None an
+    empty list; [str] is a type check, so a number is refused, not turned into text."""
+    if value == "none":
+        return value
+    items = [] if value is None else value if isinstance(value, list) else [value]
+    for item in items:
+        if not isinstance(item, str):
+            raise ServiceDataInvalid(f"expected a string, got {item!r}")
+    return items
+
+
+# 'exclude' (also in ENTITY_SERVICE_FIELDS) is left out: nothing here sends it, so it is refused.
+_T = {"entity_id": _entity_ids, "device_id": _ids_or_none, "area_id": _ids_or_none,
+      "floor_id": _ids_or_none, "label_id": _ids_or_none}
 # (required, optional) keys with each key's validator, from the schemas in Home Assistant 2026.11.3:
 # notify/const.py NOTIFY_SERVICE_SCHEMA (legacy notify actions), notify/services.py (send_message,
 # an entity action), tts/services.py (speak, an entity action), persistent_notification/services.py.
@@ -385,22 +415,28 @@ def install():
             self._pending, self._timer = None, None
 
         async def async_load(self):
+            # storage.py, 2026.11.3, lines 414 to 424: a pending data_func is called once and its
+            # result kept for the write; what is returned is a deep copy, so changing loaded data
+            # changes neither the pending write nor what was saved. A file read is a fresh parse.
             if self._pending is not None:
-                return self._pending()
+                if callable(self._pending):
+                    self._pending = self._pending()
+                return copy.deepcopy(self._pending)
             if self.key in self.hass.storage_broken:
                 raise ValueError("unreadable")
-            return self.hass.storage.get(self.key)
+            return copy.deepcopy(self.hass.storage.get(self.key))
 
         async def async_save(self, data):
             self._cancel()
-            self.hass.storage[self.key] = data
+            self.hass.storage[self.key] = copy.deepcopy(data)    # written as JSON, not kept by reference
 
         def async_delay_save(self, data_func, delay=0):
             self._cancel()
             self._pending = data_func
 
             def write():
-                self.hass.storage[self.key] = data_func()
+                pending = self._pending
+                self.hass.storage[self.key] = copy.deepcopy(pending() if callable(pending) else pending)
                 self._pending, self._timer = None, None
 
             scale = getattr(self.hass, "storage_delay_scale", 0.01)

@@ -63,9 +63,16 @@ class AlertManager:
         self.speech_error: Optional[str] = None
         # The speech-held notice, kept apart so its recovery cannot clear a speaker's failure.
         self.notice_error: Optional[str] = None
-        # A push or speech has worked since start: evidence for the problem watch that an
-        # earlier delivery failure is over (core/problems.py, ProblemWatch.healthy).
-        self.delivered = False
+        # A push, and a speech, that worked since start: the evidence for the problem watch that
+        # an earlier delivery failure is over (core/problems.py, ProblemWatch.healthy). Kept
+        # apart because a carried failure does not say which of the two it was (pass 9, R43).
+        self.push_ok = False
+        self.speech_ok = False
+        # What was already published when this sender was made, and so already handled by the
+        # one before it (a reload). Empty at a full startup, where nothing has been announced
+        # yet and everything published before start() is replayed (pass 9, R45). Home
+        # Assistant is "running" from CoreState.starting on (core.py, is_running).
+        self._baseline: Dict[str, Any] = dict(tracker.published) if hass.is_running else {}
         self._previous: Dict[str, Any] = {}
         self._unsubscribe: List[Callable[[], None]] = []
         self._cancel_confirm: Optional[Callable[[], None]] = None
@@ -92,11 +99,17 @@ class AlertManager:
     @callback
     def start(self) -> None:
         for source in rules.SOURCES:
-            self._previous[source] = self._tracker.published.get(source)
+            self._previous[source] = self._baseline.get(source)
             # A partial of a @callback method is still run on the event loop. A lambda is not
             # recognised as one, and Home Assistant would run it in a worker thread.
             self._unsubscribe.append(async_dispatcher_connect(
                 self._hass, signal_for(self._entry.entry_id, source), partial(self._on_publish, source)))
+        self._baseline = {}
+        # Publications made between setup and now were not heard: listening starts only once
+        # Home Assistant has started. Each source that changed is handled once, as one change
+        # from the baseline to what is published now (_on_publish sees nothing new twice).
+        for source in rules.SOURCES:
+            self._on_publish(source)
 
     @callback
     def stop(self) -> None:
@@ -203,9 +216,24 @@ class AlertManager:
 
     def problem_inputs(self) -> Mapping[str, Any]:
         """What core/problems.py needs from here."""
+        self._clear_notice_error()
         errors = [e for e in (self.push_error, self.speech_error, self.notice_error) if e]
+        # Every configured way of delivering has worked: only then is a failure carried from
+        # before the start known to be over (pass 9, R43). With push only and speakers set,
+        # speech is never tried, so a carried failure waits for the record's time limit.
+        push_ok = self.push_ok or not self.notify_targets
+        speech_ok = self.speech_ok or not (self.tts_entity and self.speaker_players)
         return {"gate": self.gate(), "delivery_error": "; ".join(errors) or None,
-                "delivery_ok": self.delivered and not errors}
+                "delivery_ok": push_ok and speech_ok and not errors}
+
+    @callback
+    def _clear_notice_error(self) -> None:
+        """The speech-held notice is sent only while the hold entity is broken, so once it reads
+        on or off again nothing would ever send another, and its failure would stay forever
+        (pass 9, R44). The broken entity itself has its own repair."""
+        gate = self.gate()
+        if self.notice_error and not rules.mute_gate_broken(gate[1] if gate else None):
+            self.notice_error = None
 
     async def async_test(self) -> None:
         """The test button: a push and speech whatever the alert mode is, so the whole path
@@ -232,6 +260,7 @@ class AlertManager:
         gate = self.gate()
         gate_state = gate[1] if gate else None
         held = speech and bool(players) and rules.mute_gate_holds(gate_state)
+        self._clear_notice_error()
         if rules.push_enabled(mode):
             note = f" (speakers held: {gate[0]} is {gate_state})" if held and gate else ""
             await self.async_push(title, message + note, tag=None, clears=True)
@@ -264,13 +293,15 @@ class AlertManager:
             self.speech_error = "; ".join(failed)[:300]
         elif spoken:
             self.speech_error = None
-            self.delivered = True
+            self.speech_ok = True
 
     async def async_push(self, title: str, message: str, tag: Optional[str], clears: bool,
-                         skip_sidebar: bool = False) -> bool:
+                         skip_sidebar: bool = False,
+                         on_delivered: Optional[Callable[[], None]] = None) -> bool:
         """True when at least one target took the push. A legacy notify action that swallows its
         own error (mobile_app does, for a phone it cannot reach) still counts: Home Assistant
-        gives no way to tell."""
+        gives no way to tell. on_delivered is called at the first target that takes it, before
+        the rest are tried, so a cancellation part way does not lose that fact (pass 9, R42)."""
         failed: List[str] = []
         sent = 0
         for target in self.notify_targets:
@@ -297,12 +328,15 @@ class AlertManager:
             sent += 1
             if error:
                 failed.append(f"push to {target.partition(':')[2] or target}: {error}")
+            elif on_delivered is not None:
+                on_delivered()
+                on_delivered = None
         if failed:
             self.push_error = "; ".join(failed)[:300]
         elif sent and clears:
             self.push_error = None
         if sent and not failed:
-            self.delivered = True
+            self.push_ok = True
         return sent > len(failed)
 
     @callback
@@ -318,9 +352,9 @@ class AlertManager:
 
     async def _push_repair(self, key: str, pushed: Callable[[str], None]) -> None:
         title = PUSH_TITLES.get(key, "VATSIM tracker problem")
-        if await self.async_push(title, "Open Settings > System > Repairs for what to check.",
-                                 tag=f"vatsim_{key}", clears=False, skip_sidebar=True):
-            pushed(key)
+        await self.async_push(title, "Open Settings > System > Repairs for what to check.",
+                              tag=f"vatsim_{key}", clears=False, skip_sidebar=True,
+                              on_delivered=partial(pushed, key))
 
     async def _call(self, domain: str, service: str, data: Dict[str, Any]) -> Optional[str]:
         """Make one service call. Returns the error text, or None when it worked."""

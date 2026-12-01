@@ -55,6 +55,8 @@ class _Hass:
         self.storage, self.storage_broken = {}, set()
         # Started unless a test says otherwise: most set up an entry on a running Home Assistant.
         self.started, self.at_started = True, []
+        # CoreState.starting: running for hass.is_running, but not yet started (helpers/start.py).
+        self.starting = False
         self.states, self.entity_registry = ha_stubs.States(), ha_stubs.EntityRegistry()
         outer = self
         self.config = type("C", (), {"path": staticmethod(lambda *p: os.path.join(folder, *p))})()
@@ -77,6 +79,11 @@ class _Hass:
             async def async_unload_platforms(self, entry, platforms):
                 return True
         self.config_entries = Entries()
+
+    @property
+    def is_running(self):
+        """core.py, HomeAssistant.is_running (2026.11.3, line 509): CoreState.starting or running."""
+        return self.started or self.starting
 
     def async_create_task(self, coro, name=None, eager_start=True):
         task = self.loop.create_task(coro)

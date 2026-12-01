@@ -195,7 +195,8 @@ class Reporting(Base):
 
     async def test_a_delivery_that_worked_is_the_evidence_for_a_delivery_failure(self):
         self.assertFalse(self.alerts.problem_inputs()["delivery_ok"])  # nothing sent: proves nothing
-        await self.alerts.async_announce("T", "M.", rules.MODE_PUSH_ONLY)
+        # Push and speech: with speakers set, a push alone is not enough (pass 9, R43).
+        await self.alerts.async_announce("T", "M.", rules.MODE_PUSH_AND_SPEAKER)
         self.assertTrue(self.alerts.problem_inputs()["delivery_ok"])
 
 
