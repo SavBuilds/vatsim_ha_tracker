@@ -165,6 +165,14 @@ def atis_change_message(old: State, new: State, pilot_connected: bool) -> Option
     return "VATSIM ATIS", f"{attrs.get('airport')} ATIS is now information {_PHONETIC.get(letter, letter)}."
 
 
+def atis_shown(state: State) -> bool:
+    """A destination state that shows an information letter for an airport."""
+    if state is None:
+        return False
+    value, attrs = _parts(state)
+    return value in _ATIS_STATES and bool(attrs.get("airport")) and attrs.get("atis_code") not in (None, "")
+
+
 def still_due(kind: str, published: Mapping[str, State]) -> bool:
     """Checked again when an alert's turn to be sent comes, which can be after an earlier
     announcement has played. As in the package's queued ATIS automation, an ATIS change is not

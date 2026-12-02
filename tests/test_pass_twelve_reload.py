@@ -56,14 +56,18 @@ class Reload(unittest.IsolatedAsyncioTestCase):
                                     .get("controller_callsign") == "ZZB_CTR"))
         await asyncio.sleep(1.0)                         # several polls on the new tracker
         self.assertEqual(len(self.announced("Next likely controller: Bravo Center (ZZB_CTR).")), 1)   # 39d743c: 2
-        self.assertEqual(self.hass.later, [])            # 39d743c: a second wait for the same controller
+        # The wait that was running carries on for the time it had left: not restarted at the
+        # full 20 seconds (39d743c), and not dropped (a52b5c0, review pass 13, R61).
+        self.assertEqual(len(self.hass.later), 1)
+        self.assertLess(self.hass.later[0][0], 20)
 
     async def test_an_old_baseline_is_ignored_and_removal_forgets_it(self):  # guard
         alerts_mod = sys.modules["custom_components.vatsim_atc.alerts"]
         self.assertTrue(await until(lambda: len(self.announced("Next likely controller: Bravo Center (ZZB_CTR).")) == 1))
         await self.unload()
-        stamp, previous = self.hass.data[alerts_mod.BASELINES]["entry1"]
-        self.hass.data[alerts_mod.BASELINES]["entry1"] = (stamp - alerts_mod.BASELINE_MAX_AGE_SECONDS - 1, previous)
+        stamp, previous, confirm = self.hass.data[alerts_mod.BASELINES]["entry1"]
+        self.hass.data[alerts_mod.BASELINES]["entry1"] = (
+            stamp - alerts_mod.BASELINE_MAX_AGE_SECONDS - 1, previous, confirm)
         self.assertTrue(await integration.async_setup_entry(self.hass, self.entry))
         # Too old to say what you heard: the next controller is announced again.
         self.assertTrue(await until(lambda: len(self.announced("Next likely controller: Bravo Center (ZZB_CTR).")) == 2))
@@ -85,14 +89,16 @@ class CarriedBaseline(Base):
     """The same rules at the sender, quicker: a new sender made on a running Home Assistant with
     what the previous one acted on."""
 
-    async def reloaded(self, coverage_cs="ZZA_CTR", next_cs="ZZB_CTR"):
+    async def reloaded(self, coverage_cs="ZZA_CTR", next_cs="ZZB_CTR", destination=None, confirm=None):
         previous = {
             alert_rules.COVERAGE: ("on", {"controller_callsign": coverage_cs, "last_change_reason": "controller_changed"}),
             alert_rules.NEXT_SECTOR: ("differs", {"controller_callsign": next_cs}),
-            alert_rules.DESTINATION: None,
+            alert_rules.DESTINATION: destination,
+            alert_rules.PILOT_CONNECTED: ("on", {}),
         }
         self.alerts.stop()
-        self.hass.data[alerts_mod.BASELINES] = {"entry1": (alerts_mod.time.monotonic(), previous)}
+        self.hass.later.clear()
+        self.hass.data[alerts_mod.BASELINES] = {"entry1": (alerts_mod.time.monotonic(), previous, confirm)}
         self.tracker.published = {}
         self.alerts = alerts_mod.AlertManager(self.hass, self.entry, self.tracker)
         self.alerts.async_started(self.hass)
@@ -127,6 +133,57 @@ class CarriedBaseline(Base):
 
     async def test_the_same_covering_controller_after_a_reload_starts_no_wait(self):
         await self.reloaded()
-        self.publish(alert_rules.COVERAGE, "off", controller_callsign=None, last_change_reason="initial_uncontrolled")
         self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZA_CTR", last_change_reason="became_controlled")
         self.assertEqual(self.hass.later, [])
+
+    # Review pass 13. Each fails on a52b5c0.
+
+    async def test_r62_a_real_gap_after_a_reload_then_the_same_controller_starts_the_wait(self):
+        # The tracker publishes coverage only once boundaries are loaded and the state has
+        # held (DebounceTracker), so its first "off" is real: the controller left.
+        await self.reloaded()
+        self.publish(alert_rules.COVERAGE, "off", controller_callsign=None, last_change_reason="initial_uncontrolled")
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZA_CTR", last_change_reason="became_controlled")
+        self.assertEqual([d for d, _ in self.hass.later], [20])        # a52b5c0: none, ever
+
+    async def test_r62_what_was_carried_does_not_outlive_the_warm_up(self):
+        await self.reloaded()
+        self.alerts._carry_until = 0.0                                  # the warm-up is over
+        self.publish(alert_rules.NEXT_SECTOR, "skipped_insufficient_history", controller_callsign=None)
+        self.publish(alert_rules.NEXT_SECTOR, "differs", controller_callsign="ZZB_CTR")
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.next_messages(), ["Heads up. Next likely controller: ZZB_CTR."])   # a52b5c0: []
+
+    async def test_r61_a_wait_running_at_the_reload_carries_on_for_the_time_it_had_left(self):
+        await self.reloaded(confirm=("ZZA_CTR", alerts_mod.time.monotonic() + 12.0))
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZA_CTR", last_change_reason="became_controlled")
+        self.assertEqual(len(self.hass.later), 1)                       # a52b5c0: dropped
+        self.assertTrue(10.0 < self.hass.later[0][0] <= 12.0)
+        self.hass.later.pop()[1](None)
+        await asyncio.sleep(0.05)
+        self.assertTrue(any("ZZA_CTR" in c[2]["message"] for c in self.calls("notify")
+                            if c[1] == "mobile_app_example_phone"))
+
+    async def test_r61_a_different_controller_after_the_reload_gets_the_full_wait(self):  # guard
+        await self.reloaded(confirm=("ZZA_CTR", alerts_mod.time.monotonic() + 12.0))
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZD_CTR", last_change_reason="became_controlled")
+        self.assertEqual([d for d, _ in self.hass.later], [20])
+
+    async def test_r60_the_letter_before_the_reload_is_compared_with_the_first_one_after(self):
+        shown = ("in_range", {"airport": "ZZDD", "atis_code": "A", "session": "connected"})
+        await self.reloaded(destination=shown)
+        self.publish(alert_rules.PILOT_CONNECTED, "on")
+        self.publish(alert_rules.DESTINATION, "no_destination")         # warming up
+        self.publish(alert_rules.DESTINATION, "in_range", airport="ZZDD", atis_code="B", session="connected")
+        await asyncio.sleep(0.05)
+        self.assertIn("ZZDD ATIS is now information Bravo.",            # a52b5c0: not announced
+                      [c[2]["message"] for c in self.calls("notify") if c[1] == "mobile_app_example_phone"])
+
+    async def test_r60_the_same_letter_after_a_reload_is_not_a_change(self):  # guard
+        shown = ("in_range", {"airport": "ZZDD", "atis_code": "A", "session": "connected"})
+        await self.reloaded(destination=shown)
+        self.publish(alert_rules.PILOT_CONNECTED, "on")
+        self.publish(alert_rules.DESTINATION, "in_range", airport="ZZDD", atis_code="A", session="connected")
+        self.publish(alert_rules.DESTINATION, "in_range", airport="ZZDD", atis_code="A", session="connected")
+        await asyncio.sleep(0.05)
+        self.assertEqual([c for c in self.calls("notify") if "ATIS" in str(c[2])], [])

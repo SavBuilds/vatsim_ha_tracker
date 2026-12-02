@@ -49,6 +49,10 @@ CALL_TIMEOUT_SECONDS = 60
 # already heard about (review pass 12, R50). Older than this, it no longer says what you heard.
 BASELINES = f"{DOMAIN}_alert_baselines"
 BASELINE_MAX_AGE_SECONDS = 600.0
+# How long after a reload what was carried over can still hold an alert back. The new tracker
+# names a controller again within about a minute (three polls of heading history, after the
+# boundaries load); past this, a quiet state is a real one (review pass 13, R62).
+RELOAD_WARMUP_SECONDS = 180.0
 
 
 @callback
@@ -87,24 +91,34 @@ class AlertManager:
         # yet and everything published before start() is replayed (pass 9, R45). Home
         # Assistant is "running" from CoreState.starting on (core.py, is_running).
         carried = hass.data.get(BASELINES, {}).pop(entry.entry_id, None)
-        # The next controller already announced before a reload. The new tracker warms up
-        # through states that name no one (too little history yet) before it names that
-        # controller again, and the rule would read that as a new one; until it names someone,
-        # the same name is not announced again.
+        # What the sender before a reload had said, held until the new tracker, which starts
+        # from nothing and warms up through states that name no one, says something real:
+        # - the next controller already announced: not announced again by name;
+        # - the controller covering you: not "online" again;
+        # - a controller-online wait still running: carried on for the time it had left, not
+        #   dropped and not treated as said (R61);
+        # - the destination's ATIS letter: compared with the first letter shown again (R60).
+        # Each is used once, and none outlives RELOAD_WARMUP_SECONDS after start (R62).
         self._carried_next: Optional[str] = None
-        # The same for coverage: the controller who was covering you before the reload.
         self._carried_coverage: Optional[str] = None
+        self._carried_confirm: Optional[Tuple[str, float]] = None      # (callsign, monotonic deadline)
+        self._carried_destination: Optional[Any] = None
+        self._carry_until = 0.0
         if not hass.is_running:
             self._baseline: Dict[str, Any] = {}
         elif carried is not None and time.monotonic() - carried[0] <= BASELINE_MAX_AGE_SECONDS:
             self._baseline = dict(carried[1])
             self._carried_next = rules.next_controller_named(self._baseline.get(rules.NEXT_SECTOR))
             self._carried_coverage = rules.covering_controller(self._baseline.get(rules.COVERAGE))
+            self._carried_confirm = carried[2] if len(carried) > 2 else None
+            destination = self._baseline.get(rules.DESTINATION)
+            self._carried_destination = destination if rules.atis_shown(destination) else None
         else:
             self._baseline = dict(tracker.published)
         self._previous: Dict[str, Any] = {}
         self._unsubscribe: List[Callable[[], None]] = []
         self._cancel_confirm: Optional[Callable[[], None]] = None
+        self._confirm_for: Optional[Tuple[str, float]] = None           # the wait running now
         # One announcement at a time. Two alerts from one feed update would otherwise talk
         # over each other, and on many players the second cuts the first off.
         self._lock = asyncio.Lock()
@@ -134,6 +148,7 @@ class AlertManager:
             self._unsubscribe.append(async_dispatcher_connect(
                 self._hass, signal_for(self._entry.entry_id, source), partial(self._on_publish, source)))
         self._baseline = {}
+        self._carry_until = time.monotonic() + RELOAD_WARMUP_SECONDS
         # Publications made between setup and now were not heard: listening starts only once
         # Home Assistant has started. Each source that changed is handled once, as one change
         # from the baseline to what is published now (_on_publish sees nothing new twice).
@@ -147,7 +162,8 @@ class AlertManager:
         if not self._stopped and self._unsubscribe:
             # Started and listening: hand what it acted on to the sender a reload makes next.
             self._hass.data.setdefault(BASELINES, {})[self._entry.entry_id] = (
-                time.monotonic(), dict(self._previous))
+                time.monotonic(), dict(self._previous),
+                self._confirm_for if self._cancel_confirm is not None else None)
         self._stopped = True
         for unsubscribe in self._unsubscribe:
             unsubscribe()
@@ -176,25 +192,31 @@ class AlertManager:
     def _on_publish(self, source: str) -> None:
         published = self._tracker.published
         old, new = self._previous.get(source), published.get(source)
+        if new is None:
+            return                      # nothing published yet: keep what is known (R60)
         if new is old:
             return                      # two publishes close together: the first call saw both
         self._previous[source] = new
+        if time.monotonic() > self._carry_until:
+            self._carried_next = self._carried_coverage = self._carried_destination = None
+            self._carried_confirm = None
         if source == rules.COVERAGE:
-            if self._carried_coverage is not None:
+            if self._carried_coverage is not None or self._carried_confirm is not None:
+                # The tracker publishes coverage only once it is settled, so its first
+                # coverage after a reload is real, uncovered included (R62).
                 covering = rules.covering_controller(new)
-                if covering is None:
-                    return                      # still warming up: not covered by anyone yet
                 carried, self._carried_coverage = self._carried_coverage, None
-                if covering == carried:
+                confirm, self._carried_confirm = self._carried_confirm, None
+                if covering is not None and confirm is not None and covering == confirm[0]:
+                    self._start_confirm(covering, max(0.0, confirm[1] - time.monotonic()))
+                    return
+                if covering is not None and covering == carried:
                     return                      # the controller who was there before the reload
             # The switch is read at the change as well as when the wait is over, as the
             # automation's condition did: a change while the alert is off is not announced.
             if rules.controller_online_started(old, new) and self.enabled.get(rules.CONTROLLER_ONLINE, True):
-                # Starting again replaces a wait already running, as the automation did.
-                if self._cancel_confirm is not None:
-                    self._cancel_confirm()
-                self._cancel_confirm = async_call_later(
-                    self._hass, rules.CONTROLLER_ONLINE_CONFIRM_SECONDS, self._confirm_controller_online)
+                self._start_confirm(rules.covering_controller(new) or "",
+                                    rules.CONTROLLER_ONLINE_CONFIRM_SECONDS)
         elif source == rules.NEXT_SECTOR:
             if self._carried_next is not None:
                 named = rules.next_controller_named(new)
@@ -205,12 +227,25 @@ class AlertManager:
                     return                      # the one announced before the reload
             self._send(rules.NEXT_CONTROLLER, rules.next_controller_message(old, new))
         elif source == rules.DESTINATION:
+            if self._carried_destination is not None:
+                if not rules.atis_shown(new):
+                    return                      # still warming up: no letter to compare yet
+                old, self._carried_destination = self._carried_destination, None
             pilot = published.get(rules.PILOT_CONNECTED, (None, {}))[0]
             self._send(rules.ATIS_CHANGE, rules.atis_change_message(old, new, pilot == "on"))
 
     @callback
+    def _start_confirm(self, callsign: str, delay: float) -> None:
+        # Starting again replaces a wait already running, as the automation did.
+        if self._cancel_confirm is not None:
+            self._cancel_confirm()
+        self._confirm_for = (callsign, time.monotonic() + delay)
+        self._cancel_confirm = async_call_later(self._hass, delay, self._confirm_controller_online)
+
+    @callback
     def _confirm_controller_online(self, _now: Any = None) -> None:
         self._cancel_confirm = None
+        self._confirm_for = None
         self._send(rules.CONTROLLER_ONLINE,
                    rules.controller_online_message(self._tracker.published.get(rules.COVERAGE)))
 

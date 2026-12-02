@@ -73,6 +73,8 @@ class Polygon:
     def covers(self, x: float, y: float) -> bool:
         """True for a point inside or on the edge (the edge of a hole included)."""
         x0, y0, x1, y1 = self.bbox
+        if x1 > 180.0 and x < x0:
+            x += 360.0          # an outline unwrapped past 180 (_continuous)
         if not (x0 <= x <= x1 and y0 <= y <= y1):
             return False
         rel = ring_relation(x, y, self.exterior)
@@ -93,7 +95,7 @@ class Boundary:
 
     def covers(self, x: float, y: float) -> bool:
         x0, y0, x1, y1 = self.bbox
-        if not (x0 <= x <= x1 and y0 <= y <= y1):
+        if not (y0 <= y <= y1 and (x0 <= x <= x1 or (x1 > 180.0 and x0 <= x + 360.0 <= x1))):
             return False
         return any(p.covers(x, y) for p in self.polygons)
 
@@ -108,14 +110,37 @@ def _bbox(points: Iterable[Coord]) -> tuple[float, float, float, float]:
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def _continuous(ring: Ring) -> Ring:
+    """The ring with no edge more than 180 degrees of longitude long. An outline drawn across
+    the antimeridian (179.5 then -179.5) would otherwise have an edge running the long way
+    round the globe, and both containment and crossings read it as the rest of the world.
+    Such a ring is unwrapped to run past 180 (179.5 then 180.5); a ring that does not cross
+    is unchanged (review pass 13, R65)."""
+    out = [ring[0]]
+    for x, y in ring[1:]:
+        px = out[-1][0]
+        while x - px > 180.0:
+            x -= 360.0
+        while px - x > 180.0:
+            x += 360.0
+        out.append((x, y))
+    if min(p[0] for p in out) < -180.0:
+        out = [(x + 360.0, y) for x, y in out]
+    return tuple(out)
+
+
 def _polygon(coords: Sequence) -> Optional[Polygon]:
     if not coords:
         return None
-    exterior = _close(coords[0])
+    exterior = _continuous(_close(coords[0]))
     if len(exterior) < 4:
         return None
-    holes = tuple(h for h in (_close(r) for r in coords[1:]) if len(h) >= 4)
-    return Polygon(exterior, holes, _bbox(exterior))
+    holes = tuple(_continuous(h) for h in (_close(r) for r in coords[1:]) if len(h) >= 4)
+    box = _bbox(exterior)
+    if box[2] > 180.0:
+        # A hole drawn west of the line, inside an outline now unwrapped east past 180.
+        holes = tuple(tuple((x + 360.0, y) for x, y in h) if _bbox(h)[2] < box[0] else h for h in holes)
+    return Polygon(exterior, holes, box)
 
 
 def boundary_from_geojson(geometry: Optional[dict]) -> Optional[Boundary]:
@@ -152,6 +177,8 @@ def first_crossing(boundary: Boundary, start: Coord, end: Coord) -> Optional[Coo
     if abs(qx - px) > 180.0:
         qx += -360.0 if qx > px else 360.0
         offsets = (0.0, 360.0, -360.0)
+    elif boundary.bbox[2] > 180.0:
+        offsets = (0.0, -360.0)     # an outline unwrapped past 180 (_continuous), met west of the line
     best: Optional[float] = None
     for offset in offsets:
         t = _first_crossing_t(boundary, px, py, qx, qy, offset)

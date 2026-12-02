@@ -452,6 +452,13 @@ class VatspyRawData:
     names: Dict[str, Tuple[str, str]] = field(default_factory=dict)
 
 
+@dataclass
+class SimawareReport:
+    """What one read of the approach-boundaries file found wrong. Owned by that load."""
+    issues: int = 0
+    error: Optional[str] = None
+
+
 @dataclass(frozen=True)
 class GeometrySnapshot:
     version: int
@@ -852,32 +859,46 @@ class VatsimAtcEngine:
         self._simaware_thread = self._start_loader_thread(self._load_simaware_worker, name)
 
     def _load_simaware_worker(self) -> None:
+        # The snapshot this retry adds to. A full load can start while the retry runs (the
+        # weekly refresh does not wait for it) and swap in newer boundaries first; the retry's
+        # result is then for a snapshot that is gone, and is dropped (review pass 13, R63).
+        geometry = self._geometry
+        base_version = geometry.version if geometry is not None else None
+        report = SimawareReport()
         try:
-            self._simaware_load_issue_count = 0
-            features = self._fetch_and_parse_simaware()
+            features = self._fetch_and_parse_simaware(report)
         except Exception as exc:
             if getattr(exc, "kind", "") == "Stopped":
                 return
-            self._last_simaware_error = f"{type(exc).__name__}: {exc}"[:300]
-            return
-        if features:
-            self.run_in(self._apply_simaware_features, 0, features=tuple(features),
-                        issues=self._simaware_load_issue_count)
+            report.error = f"{type(exc).__name__}: {exc}"[:300]
+            features = []
+        self.run_in(self._apply_simaware_features, 0, features=tuple(features),
+                    report=report, base_version=base_version)
 
     def _apply_simaware_features(self, kwargs) -> None:
-        if self._geometry is None:
-            return      # a full load will read the file itself
-        self._geometry_version_counter += 1
-        self._geometry = replace(self._geometry, version=self._geometry_version_counter,
+        geometry = self._geometry
+        if geometry is None or geometry.version != kwargs["base_version"]:
+            return      # a full load read the file after this retry did, and its result stands
+        report: SimawareReport = kwargs["report"]
+        self._last_simaware_error = report.error
+        if not kwargs["features"]:
+            return
+        self._geometry = replace(geometry, version=self._next_geometry_version(),
                                  tracon_features=kwargs["features"],
-                                 simaware_load_issue_count=kwargs["issues"])
+                                 simaware_load_issue_count=report.issues)
         self.log(f"Approach boundaries loaded on retry ({len(kwargs['features'])} features)", level="INFO")
 
+    def _next_geometry_version(self) -> int:
+        # Numbered on the event loop only. Both loaders used to count on their own threads,
+        # and two snapshots could share a number; the cached approach names are keyed by it.
+        self._geometry_version_counter += 1
+        return self._geometry_version_counter
+
     def _load_geometry_worker(self) -> None:
+        report = SimawareReport()
         try:
-            self._simaware_load_issue_count = 0
             ctr_raw = self._fetch_and_parse_vatspy()
-            tracon_features = self._fetch_and_parse_simaware()
+            tracon_features = self._fetch_and_parse_simaware(report)
         except Exception as exc:
             if getattr(exc, "kind", "") == "Stopped":
                 return  # the host is shutting down mid-load: not a failure worth reporting
@@ -889,19 +910,19 @@ class VatsimAtcEngine:
                      f"scheduled refresh", level="WARNING")
             return
 
-        self._geometry_version_counter += 1
         snapshot = GeometrySnapshot(
-            version=self._geometry_version_counter,
+            version=0,          # numbered when it is swapped in, on the event loop
             ctr_raw=ctr_raw,
             tracon_features=tuple(tracon_features),
             loaded_at=time.time(),
-            simaware_load_issue_count=self._simaware_load_issue_count,
+            simaware_load_issue_count=report.issues,
         )
-        self.run_in(self._apply_geometry_snapshot, 0, snapshot=snapshot)
+        self.run_in(self._apply_geometry_snapshot, 0, snapshot=snapshot, simaware_error=report.error)
 
     def _apply_geometry_snapshot(self, kwargs) -> None:
-        snapshot: GeometrySnapshot = kwargs["snapshot"]
+        snapshot: GeometrySnapshot = replace(kwargs["snapshot"], version=self._next_geometry_version())
         self._geometry = snapshot
+        self._last_simaware_error = kwargs.get("simaware_error")
         self._last_geometry_refresh_error = None
         self._last_geometry_refresh_error_ts = None
         self._resolved_ctr_cache = {}
@@ -1049,10 +1070,11 @@ class VatsimAtcEngine:
 
         return {prefix: tuple(ids) for prefix, ids in prefix_to_boundary_ids.items()}
 
-    def _fetch_and_parse_simaware(self) -> List[TraconFeature]:
-        # Why the configured file gave no features, for the approach-boundaries repair. Set on
-        # the loader thread; a single assignment, read on the loop.
-        self._last_simaware_error = None
+    def _fetch_and_parse_simaware(self, report: "SimawareReport") -> List[TraconFeature]:
+        # Why the configured file gave no features, for the approach-boundaries repair, and how
+        # many entries were skipped: gathered in this load's own report and published on the
+        # loop with its result. Shared fields let a retry and a full load overwrite each
+        # other's diagnostics (review pass 13, R63).
         if not self.simaware_boundaries_path:
             self.log("No simaware_boundaries_path configured; running in "
                      "CTR/FSS-only mode (APP/DEP coverage disabled)", level="INFO")
@@ -1060,7 +1082,7 @@ class VatsimAtcEngine:
 
         path = self.simaware_boundaries_path
         if not os.path.exists(path):
-            self._last_simaware_error = "the configured path does not exist"
+            report.error = "the configured path does not exist"
             self.log(f"simaware_boundaries_path '{path}' does not exist; "
                      f"running in CTR/FSS-only mode this cycle (fail-soft)", level="WARNING")
             return []
@@ -1068,7 +1090,7 @@ class VatsimAtcEngine:
         if os.path.isdir(path):
             file_paths = sorted(glob.glob(os.path.join(path, "*.geojson")))
             if not file_paths:
-                self._last_simaware_error = "the configured folder has no .geojson files"
+                report.error = "the configured folder has no .geojson files"
                 self.log(f"No *.geojson files found under '{path}'; "
                          f"running in CTR/FSS-only mode", level="WARNING")
         else:
@@ -1080,8 +1102,8 @@ class VatsimAtcEngine:
                 with open(file_path, "r", encoding="utf-8") as f:
                     document = json.load(f)
             except Exception as exc:
-                self._simaware_load_issue_count += 1
-                self._last_simaware_error = f"{os.path.basename(file_path)}: {type(exc).__name__}: {exc}"[:300]
+                report.issues += 1
+                report.error = f"{os.path.basename(file_path)}: {type(exc).__name__}: {exc}"[:300]
                 self.log(f"Failed to read/parse SimAware file '{file_path}': {exc}; "
                          f"skipping (fail-soft)", level="WARNING")
                 continue
@@ -1091,19 +1113,20 @@ class VatsimAtcEngine:
             elif document.get("type") == "Feature":
                 features = [document]
             else:
-                self._simaware_load_issue_count += 1
+                report.issues += 1
                 self.log(f"SimAware file '{file_path}' is neither a Feature nor a "
                          f"FeatureCollection; skipping (fail-soft)", level="WARNING")
                 continue
 
             for feature in features:
-                parsed = self._parse_tracon_feature(feature, len(tracon_features))
+                parsed = self._parse_tracon_feature(feature, len(tracon_features), report)
                 if parsed is not None:
                     tracon_features.append(parsed)
 
         return tracon_features
 
-    def _parse_tracon_feature(self, feature: dict, index_for_fallback_id: int) -> Optional[TraconFeature]:
+    def _parse_tracon_feature(self, feature: dict, index_for_fallback_id: int,
+                              report: "SimawareReport") -> Optional[TraconFeature]:
         props = feature.get("properties", {}) or {}
         prefixes = props.get("prefix") or []
         if isinstance(prefixes, str):
@@ -1112,7 +1135,7 @@ class VatsimAtcEngine:
         polygon_id = str(props.get("id") or props.get("name") or f"tracon_{index_for_fallback_id}")
 
         if not prefixes:
-            self._simaware_load_issue_count += 1
+            report.issues += 1
             self.log(f"SimAware feature '{polygon_id}' has no prefixes; skipping (fail-soft)",
                      level="WARNING")
             return None
@@ -1124,7 +1147,7 @@ class VatsimAtcEngine:
                 geometry=geom, name=name if isinstance(name, str) and name.strip() else None,
             )
         except Exception as exc:
-            self._simaware_load_issue_count += 1
+            report.issues += 1
             self.log(f"Failed to parse TRACON geometry '{polygon_id}': {exc}; "
                      f"skipping (fail-soft)", level="WARNING")
             return None
@@ -2493,7 +2516,7 @@ class VatsimAtcEngine:
                         "properties": {
                             "callsign": callsign,
                             "frequency": frequency,
-                            "facility": "CTR",
+                            "facility": "FSS" if facility == FACILITY_FSS else "CTR",
                             "boundary_id": feature.fir_id,
                         },
                     })
@@ -2589,7 +2612,10 @@ class VatsimAtcEngine:
         if ctr_candidate is not None:
             controller, feature = ctr_candidate
             identity = SectorIdentity(mode, controller.get("callsign"), feature.fir_id)
-            return identity, ResolvedCoverage(identity, controller.get("frequency"), "CTR", feature.geometry)
+            # FSS keeps its own facility: the name says "Radio" for it, and "Center" only for
+            # a centre (core/names.py). Both were reported as CTR (review pass 13, R64).
+            facility = "FSS" if controller.get("facility") == FACILITY_FSS else "CTR"
+            return identity, ResolvedCoverage(identity, controller.get("frequency"), facility, feature.geometry)
 
         return SectorIdentity(mode, None, None), None
 

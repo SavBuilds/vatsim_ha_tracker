@@ -99,7 +99,8 @@ class Published(unittest.TestCase):
                           vatspy_boundaries_url=a.BOUNDARIES_URL, vatspy_dat_url=a.DAT_URL, metar_fallback=False)
         feature = app._parse_tracon_feature(
             {"type": "Feature", "properties": {"id": "ZZT", "prefix": ["ZZT"], "name": "Example Approach"},
-             "geometry": {"type": "Polygon", "coordinates": a.square(21, 9, 22, 10)}}, 0)
+             "geometry": {"type": "Polygon", "coordinates": a.square(21, 9, 22, 10)}}, 0,
+            load("core.engine").SimawareReport())
         self.assertEqual(feature.name, "Example Approach")
 
 
