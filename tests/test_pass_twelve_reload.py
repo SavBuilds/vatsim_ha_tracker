@@ -48,25 +48,25 @@ class Reload(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await integration.async_setup_entry(self.hass, self.entry))
 
     async def test_a_reload_does_not_repeat_the_next_controller_or_restart_the_online_wait(self):
-        self.assertTrue(await until(lambda: len(self.announced("Next likely controller: ZZB_CTR")) == 1))
+        self.assertTrue(await until(lambda: len(self.announced("Next likely controller: Bravo Center (ZZB_CTR).")) == 1))
         self.assertEqual(len(self.hass.later), 1)        # the controller-online wait, running
         await self.reload()
         tracker = self.entry.runtime_data
         self.assertTrue(await until(lambda: (tracker.published.get("sensor.vatsim_next_sector") or (None, {}))[1]
                                     .get("controller_callsign") == "ZZB_CTR"))
         await asyncio.sleep(1.0)                         # several polls on the new tracker
-        self.assertEqual(len(self.announced("Next likely controller: ZZB_CTR")), 1)   # 39d743c: 2
+        self.assertEqual(len(self.announced("Next likely controller: Bravo Center (ZZB_CTR).")), 1)   # 39d743c: 2
         self.assertEqual(self.hass.later, [])            # 39d743c: a second wait for the same controller
 
     async def test_an_old_baseline_is_ignored_and_removal_forgets_it(self):  # guard
         alerts_mod = sys.modules["custom_components.vatsim_atc.alerts"]
-        self.assertTrue(await until(lambda: len(self.announced("Next likely controller: ZZB_CTR")) == 1))
+        self.assertTrue(await until(lambda: len(self.announced("Next likely controller: Bravo Center (ZZB_CTR).")) == 1))
         await self.unload()
         stamp, previous = self.hass.data[alerts_mod.BASELINES]["entry1"]
         self.hass.data[alerts_mod.BASELINES]["entry1"] = (stamp - alerts_mod.BASELINE_MAX_AGE_SECONDS - 1, previous)
         self.assertTrue(await integration.async_setup_entry(self.hass, self.entry))
         # Too old to say what you heard: the next controller is announced again.
-        self.assertTrue(await until(lambda: len(self.announced("Next likely controller: ZZB_CTR")) == 2))
+        self.assertTrue(await until(lambda: len(self.announced("Next likely controller: Bravo Center (ZZB_CTR).")) == 2))
         await self.unload()
         self.assertIn("entry1", self.hass.data[alerts_mod.BASELINES])
         await integration.async_remove_entry(self.hass, self.entry)

@@ -6,7 +6,7 @@ It is a custom integration: one install, one setup dialog that asks for your VAT
 
 Needs Home Assistant 2026.10 or later.
 
-**Status: beta (2.0.0b16).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
+**Status: beta (2.0.0b17).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
 
 ---
 
@@ -97,8 +97,8 @@ All belong to the device **VATSIM Tracker**. The ids below are the defaults.
 |---|---|---|
 | `binary_sensor.vatsim_tracker_pilot_connected` | on while your CID is connected | `presence_state` |
 | `device_tracker.vatsim_tracker_aircraft` | position | `callsign`, `altitude_ft`, `groundspeed_kt`, `heading_deg`, `session_active`, `last_seen_ts` |
-| `binary_sensor.vatsim_tracker_atc_coverage` | on while a controller covers you | `controller_callsign`, `frequency`, `polygon_id`, `boundary_geojson` |
-| `sensor.vatsim_tracker_next_sector` | result of the lookahead | `result_kind`, `next_controller_callsign`, `next_frequency`, `eta_text`, `eta_minutes`, `eta_distance_nm`, `next_boundary_geojson` |
+| `binary_sensor.vatsim_tracker_atc_coverage` | on while a controller covers you | `controller_callsign`, `controller_name` (for example Miami Center), `frequency`, `polygon_id`, `boundary_geojson` |
+| `sensor.vatsim_tracker_next_sector` | result of the lookahead | `result_kind`, `next_controller_callsign`, `next_controller_name`, `next_frequency`, `eta_text`, `eta_minutes`, `eta_distance_nm`, `next_boundary_geojson` |
 | `sensor.vatsim_tracker_destination` | which airport the ATIS card shows | `atis_online`, `atis_code`, `atis_frequency`, `range_nm`, `session`, and the METAR fields |
 | `sensor.vatsim_tracker_flight_route` | state of the route line | `departure`, `arrival`, `resolved_waypoint_count`, `unresolved_token_count`, `route_geojson` |
 | `sensor.vatsim_tracker_session_track` | state of the track | `point_count`, `track_geojson` |
@@ -132,7 +132,7 @@ The dashboard in this release does not yet draw the METAR on the ATIS card; the 
 
 Alerts are part of the integration. There is nothing to copy and no YAML to edit.
 
-- **What is announced:** a controller came online covering you (after 20 seconds, so one who logs straight off again is not announced), the next controller ahead on your track changed, the ATIS letter at the airport on the ATIS card changed. Announcements are sent one at a time: one that arrives while another is being sent waits, and is checked again (its switch, the mode, and for an ATIS change whether you are still connected) before it goes. At most one of each kind waits, and a newer one replaces it, so after a delay you hear the latest next controller, not every one in between. "Sent" means Home Assistant's calls have returned: a text-to-speech call returns once the speaker has been told to play, so a speaker can still cut off one announcement with the next. A push or speech call that has not answered in a minute is given up and reported as a repair, so one stuck speaker does not hold up the rest. Giving up only ends the wait: a call Home Assistant has already handed on (to a speaker, or to a notify service that works in the background) can still play or arrive after that, over the next announcement.
+- **What is announced:** a controller came online covering you (after 20 seconds, so one who logs straight off again is not announced), the next controller ahead on your track changed, the ATIS letter at the airport on the ATIS card changed. Controllers are named the way you would hear them where the data allows: speech says "Miami Center", and pushes show "Miami Center (MIA_06_CTR)". The names come from the VAT-Spy and SimAware data the integration already reads; where a country gives no word for its centres, "Center" is used, and without a name the callsign alone is used. Announcements are sent one at a time: one that arrives while another is being sent waits, and is checked again (its switch, the mode, and for an ATIS change whether you are still connected) before it goes. At most one of each kind waits, and a newer one replaces it, so after a delay you hear the latest next controller, not every one in between. "Sent" means Home Assistant's calls have returned: a text-to-speech call returns once the speaker has been told to play, so a speaker can still cut off one announcement with the next. A push or speech call that has not answered in a minute is given up and reported as a repair, so one stuck speaker does not hold up the rest. Giving up only ends the wait: a call Home Assistant has already handed on (to a speaker, or to a notify service that works in the background) can still play or arrive after that, over the next announcement.
 - **Out of the box** alerts are pushed as a notice in the Home Assistant sidebar.
 - **To send them to your phone or to speakers:** Settings > Devices & services > VATSIM ATC Tracker > Configure > Alerts. Choose where pushes go, which speakers, the text-to-speech engine, and optionally an entity that holds speech while it is on (pushes still go, and say speech was held).
 - **Day to day,** on the VATSIM Tracker device: **Alert mode** (Disabled, Push and speakers, Push only, Speakers only), a switch for each of the three alerts, a switch for each speaker you chose, and **Test alert**, which sends a push and speech through everything you set, without a flight.

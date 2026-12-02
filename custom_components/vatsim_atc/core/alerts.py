@@ -57,7 +57,17 @@ _PHONETIC = {
     "O": "Oscar", "P": "Papa", "Q": "Quebec", "R": "Romeo", "S": "Sierra", "T": "Tango", "U": "Uniform",
     "V": "Victor", "W": "Whiskey", "X": "X-ray", "Y": "Yankee", "Z": "Zulu"}
 
-Message = Tuple[str, str]   # (title, text)
+# (title, text) or (title, text, spoken): written text names the position and its callsign,
+# "Miami Center (MIA_06_CTR)", and speech says only the name, since a speaker reads a callsign
+# out letter by letter. Without a name both are the callsign, as before.
+Message = Tuple[str, ...]
+
+
+def _position(attrs: Mapping[str, Any], callsign: str, prefix: str) -> Tuple[str, ...]:
+    name = attrs.get("controller_name")
+    if not isinstance(name, str) or not name.strip():
+        return (f"{prefix}{callsign}.",)
+    return (f"{prefix}{name} ({callsign}).", f"{prefix}{name}.")
 
 
 def push_enabled(mode: str) -> bool:
@@ -101,7 +111,7 @@ def controller_online_message(coverage: State) -> Optional[Message]:
     callsign = attrs.get("controller_callsign")
     if state != "on" or callsign in _NO_CALLSIGN:
         return None
-    return "VATSIM ATC Online", f"Attention. ATC is now online: {callsign}."
+    return ("VATSIM ATC Online",) + _position(attrs, callsign, "Attention. ATC is now online: ")
 
 
 def covering_controller(state: State) -> Optional[str]:
@@ -134,7 +144,7 @@ def next_controller_message(old: State, new: State) -> Optional[Message]:
         return None
     if state in _NEXT_SECTOR_QUIET or callsign in _NO_CALLSIGN:
         return None
-    return "VATSIM Next ATC", f"Heads up. Next likely controller: {callsign}."
+    return ("VATSIM Next ATC",) + _position(attrs, callsign, "Heads up. Next likely controller: ")
 
 
 def atis_change_message(old: State, new: State, pilot_connected: bool) -> Optional[Message]:

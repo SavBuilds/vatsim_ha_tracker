@@ -38,12 +38,13 @@ import time
 import traceback
 import uuid
 from collections import ChainMap, deque
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from .. import geo
+from . import names as position_names
 from . import polling
 
 
@@ -440,12 +441,15 @@ class TraconFeature:
     prefixes: Tuple[str, ...]
     suffix: str  # "APP" or "DEP"
     geometry: Any
+    name: Optional[str] = None   # "Miami Approach", from the SimAware file
 
 
 @dataclass(frozen=True)
 class VatspyRawData:
     prefix_to_boundary_id: Dict[str, Tuple[str, ...]]
     boundary_features_by_id: Dict[str, Any]  # raw GeoJSON feature dicts
+    # Boundary id -> (base name, country word), for spoken position names (core/names.py).
+    names: Dict[str, Tuple[str, str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -923,7 +927,15 @@ class VatsimAtcEngine:
     def _fetch_and_parse_vatspy(self) -> VatspyRawData:
         boundaries_geojson = json.loads(self.http_get(self.vatspy_boundaries_url, timeout=15))
 
-        prefix_to_boundary_id = self._parse_vatspy_dat_firs(self.http_get(self.vatspy_dat_url, timeout=15))
+        dat_text = self.http_get(self.vatspy_dat_url, timeout=15)
+        prefix_to_boundary_id = self._parse_vatspy_dat_firs(dat_text)
+        try:
+            centre_names = position_names.parse_vatspy(dat_text)
+        except Exception as exc:
+            # Names are a nicety: boundaries without them still give full coverage, and the
+            # callsign is shown either way. Counted in the log only.
+            self.log(f"Could not read position names from VATSpy.dat ({exc}); callsigns only", level="WARNING")
+            centre_names = {}
 
         boundary_features_by_id: Dict[str, Any] = {}
         for feature in boundaries_geojson.get("features", []):
@@ -961,6 +973,7 @@ class VatsimAtcEngine:
         return VatspyRawData(
             prefix_to_boundary_id=prefix_to_boundary_id,
             boundary_features_by_id=boundary_features_by_id,
+            names=centre_names,
         )
 
     @staticmethod
@@ -1105,9 +1118,10 @@ class VatsimAtcEngine:
             return None
         try:
             geom = _boundary_or_raise(feature["geometry"])
+            name = props.get("name")
             return TraconFeature(
                 polygon_id=polygon_id, prefixes=tuple(prefixes), suffix=suffix,
-                geometry=geom,
+                geometry=geom, name=name if isinstance(name, str) and name.strip() else None,
             )
         except Exception as exc:
             self._simaware_load_issue_count += 1
@@ -2618,6 +2632,7 @@ class VatsimAtcEngine:
         attrs = {
             "friendly_name": "VATSIM ATC Coverage",
             "controller_callsign": coverage.identity.controller_callsign if coverage else None,
+            "controller_name": self._position_name(coverage),
             "frequency": coverage.frequency if coverage else None,
             "polygon_id": coverage.identity.polygon_id if coverage else None,
             "mode": coverage.facility if coverage else None,
@@ -2638,6 +2653,18 @@ class VatsimAtcEngine:
             attributes=attrs,
         )
 
+    def _position_name(self, coverage: Optional[ResolvedCoverage]) -> Optional[str]:
+        """'Miami Center' for the position, or None (core/names.py)."""
+        geometry = self._geometry
+        if coverage is None or geometry is None:
+            return None
+        cached = getattr(self, "_approach_names", None)
+        if cached is None or cached[0] != geometry.version:
+            cached = (geometry.version, {f.polygon_id: f.name for f in geometry.tracon_features if f.name})
+            self._approach_names = cached
+        return position_names.position_name(
+            coverage.facility, coverage.identity.polygon_id, geometry.ctr_raw.names, cached[1])
+
     def _refresh_current_details(self, coverage: ResolvedCoverage) -> None:
         """The same controller on the same sector, already published: a new frequency or a
         reloaded boundary still has to reach the entity. The reason is kept as it was, so no
@@ -2645,6 +2672,7 @@ class VatsimAtcEngine:
         attrs = dict(self._last_current_published[1])
         attrs["frequency"] = coverage.frequency
         attrs["mode"] = coverage.facility
+        attrs["controller_name"] = self._position_name(coverage)
         # The outline is serialised only when the geometry object changed (a boundary reload).
         if coverage.geometry is not getattr(self, "_last_current_geometry", None):
             attrs["boundary_geojson"] = self._geometry_to_geojson_str(coverage.geometry)
@@ -2790,9 +2818,11 @@ class VatsimAtcEngine:
         frequency = next_coverage.frequency if next_coverage else None
         polygon_id = next_coverage.identity.polygon_id if next_coverage else None
         projection_note = app_reason if app_excluded else None
+        controller_name = self._position_name(next_coverage)
         attrs = {
             "friendly_name": "VATSIM Next Sector",
             "next_controller_callsign": controller_callsign,
+            "next_controller_name": controller_name,
             "next_frequency": frequency,
             "next_polygon_id": polygon_id,
             "app_dep_excluded_from_projection": app_excluded,
@@ -2802,6 +2832,7 @@ class VatsimAtcEngine:
             "eta_distance_nm": round(eta_distance_nm, 1) if eta_distance_nm is not None else None,
             "eta_text": eta_text,
             "controller_callsign": controller_callsign,
+            "controller_name": controller_name,
             "frequency": frequency,
             "polygon_id": polygon_id,
             "result_kind": kind.value,

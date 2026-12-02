@@ -18,3 +18,4 @@ tests/test_pass_nine.py	mobile_app	mobile_app_example_phone\b
 tests/test_pass_nine.py	notify-target	notify\.example_watch\b
 tests/test_pass_ten.py	notify-target	notify\.example_watch\b
 tests/test_pass_twelve_reload.py	mobile_app	mobile_app_example_phone\b
+tests/test_position_names.py	mobile_app	mobile_app_example_phone\b

@@ -112,7 +112,7 @@ class AlertManager:
         self._stopped = False
         # The newest message of each kind still waiting for its turn, and the kinds that have a
         # task waiting for the lock. Bounds the queue at one per kind.
-        self._pending: Dict[str, Tuple[Tuple[str, str], Optional[str]]] = {}
+        self._pending: Dict[str, Tuple[Tuple[str, ...], Optional[str]]] = {}
         self._waiting: Set[str] = set()
 
     # ---- lifecycle -------------------------------------------------------------------------
@@ -220,7 +220,7 @@ class AlertManager:
             self._queue(kind, message)
 
     @callback
-    def _queue(self, kind: str, message: Tuple[str, str], mode: Optional[str] = None) -> None:
+    def _queue(self, kind: str, message: Tuple[str, ...], mode: Optional[str] = None) -> None:
         if self._stopped:
             return
         # A newer message replaces one of the same kind still waiting: after a stall only the
@@ -241,13 +241,13 @@ class AlertManager:
                     return
                 message, mode = item
                 if mode is not None:            # the test button: its own mode, no switch
-                    await self.async_announce(message[0], message[1], mode)
+                    await self.async_announce(message[0], message[1], mode, *message[2:3])
                     return
                 # Read again now that it is this alert's turn: the switch, the mode or the
                 # flight may have changed while an earlier announcement played.
                 if not self.enabled.get(kind, True) or not rules.still_due(kind, self._tracker.published):
                     return
-                await self.async_announce(message[0], message[1], self.mode)
+                await self.async_announce(message[0], message[1], self.mode, *message[2:3])
         finally:
             if not turn:                        # cancelled while waiting
                 self._waiting.discard(kind)
@@ -305,7 +305,8 @@ class AlertManager:
             return f"{entity_id} is unavailable"
         return None
 
-    async def async_announce(self, title: str, message: str, mode: str) -> None:
+    async def async_announce(self, title: str, message: str, mode: str, spoken: Optional[str] = None) -> None:
+        """Push message and speak spoken (message when there is no separate spoken text)."""
         speech = rules.speech_enabled(mode)
         players = [p for p in self.speaker_players if self.speakers.get(p, True)] if self.tts_entity else []
         gate = self.gate()
@@ -335,7 +336,7 @@ class AlertManager:
             error = self._unusable(self.tts_entity) or self._unusable(player)
             if error is None:
                 error = await self._call("tts", "speak", {
-                    "entity_id": self.tts_entity, "media_player_entity_id": player, "message": message})
+                    "entity_id": self.tts_entity, "media_player_entity_id": player, "message": spoken or message})
             if error:
                 self.speech_errors[player] = f"speech on {player}: {error}"[:300]
             else:

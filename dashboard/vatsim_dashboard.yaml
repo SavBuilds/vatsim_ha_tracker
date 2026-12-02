@@ -138,7 +138,9 @@ views:
           else if (cov.state === 'on') {
             const a = cov.attributes;
             f = a.frequency ? esc(a.frequency) : '---.---'; c = 'var(--green-color, #4caf50)';
-            s = esc(a.controller_callsign || 'Controller online');
+            s = a.controller_name && a.controller_callsign
+              ? `${esc(a.controller_name)} <span class="dim">${esc(a.controller_callsign)}</span>`
+              : esc(a.controller_callsign || 'Controller online');
           } else { f = '122.800'; c = 'var(--blue-grey-color, #607d8b)'; s = 'UNICOM, no ATC covers you'; }
           return `<div class="lbl">ACTIVE COMM</div><div class="big" style="color: ${c}">${f}</div><div class="sub">${s}</div>`;
           ]]]
@@ -166,7 +168,10 @@ views:
           else if (!on) s = 'Not connected';
           else if (k === 'different_sector' && a.next_controller_callsign) {
             f = a.next_frequency ? esc(a.next_frequency) : '---.---'; c = 'var(--amber-color, #ffc107)';
-            s = esc(a.next_controller_callsign) + (when ? ` <span class="dim">${when}</span>` : '');
+            const who = a.next_controller_name
+              ? `${esc(a.next_controller_name)} <span class="dim">${esc(a.next_controller_callsign)}</span>`
+              : esc(a.next_controller_callsign);
+            s = who + (when ? ` <span class="dim">${when}</span>` : '');
           } else if (k === 'projected_uncontrolled') {
             f = '122.800'; c = 'var(--deep-orange-color, #ff6f22)'; s = 'Leaving coverage' + (when ? ` <span class="dim">${when}</span>` : '');
           } else if (k === 'same_sector') s = 'No handoff ahead';
