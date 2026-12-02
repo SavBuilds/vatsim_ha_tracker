@@ -173,6 +173,30 @@ def atis_shown(state: State) -> bool:
     return value in _ATIS_STATES and bool(attrs.get("airport")) and attrs.get("atis_code") not in (None, "")
 
 
+def atis_board(state: State) -> Optional[Tuple[Any, Any]]:
+    """(state, airport) of a destination state that shows a letter, else None: which board a
+    letter is on, so a departure board seen during a reload's warm-up is not compared with
+    the destination's (review pass 14, R69)."""
+    if not atis_shown(state):
+        return None
+    value, attrs = _parts(state)
+    return value, attrs.get("airport")
+
+
+FEED_HEALTH = "sensor.vatsim_feed_health"
+_APPROACH_PENDING = ("configured_but_unloaded", "configured_but_empty")
+
+
+def approach_boundaries_pending(health: State) -> bool:
+    """Approach boundaries are set up but not in use, so coverage is worked out from centres
+    alone and an approach controller covering you reads as no one (review pass 14, R66). The
+    tracker publishes health on every poll and coverage only after two polls agree, so health
+    is there first; with no health at all this says no."""
+    if health is None:
+        return False
+    return _parts(health)[1].get("app_dep_status") in _APPROACH_PENDING
+
+
 def still_due(kind: str, published: Mapping[str, State]) -> bool:
     """Checked again when an alert's turn to be sent comes, which can be after an earlier
     announcement has played. As in the package's queued ATIS automation, an ATIS change is not

@@ -889,8 +889,9 @@ class VatsimAtcEngine:
         self.log(f"Approach boundaries loaded on retry ({len(kwargs['features'])} features)", level="INFO")
 
     def _next_geometry_version(self) -> int:
-        # Numbered on the event loop only. Both loaders used to count on their own threads,
-        # and two snapshots could share a number; the cached approach names are keyed by it.
+        # Numbered only in the swaps, which run one at a time on the tracker's single worker
+        # (host.py, run_in). Both loaders used to count on their own loader threads, and two
+        # snapshots could share a number; the cached approach names are keyed by it.
         self._geometry_version_counter += 1
         return self._geometry_version_counter
 
@@ -911,7 +912,7 @@ class VatsimAtcEngine:
             return
 
         snapshot = GeometrySnapshot(
-            version=0,          # numbered when it is swapped in, on the event loop
+            version=0,          # numbered when it is swapped in (_next_geometry_version)
             ctr_raw=ctr_raw,
             tracon_features=tuple(tracon_features),
             loaded_at=time.time(),
@@ -1072,8 +1073,8 @@ class VatsimAtcEngine:
 
     def _fetch_and_parse_simaware(self, report: "SimawareReport") -> List[TraconFeature]:
         # Why the configured file gave no features, for the approach-boundaries repair, and how
-        # many entries were skipped: gathered in this load's own report and published on the
-        # loop with its result. Shared fields let a retry and a full load overwrite each
+        # many entries were skipped: gathered in this load's own report and published with its
+        # result, when that is swapped in. Shared fields let a retry and a full load overwrite each
         # other's diagnostics (review pass 13, R63).
         if not self.simaware_boundaries_path:
             self.log("No simaware_boundaries_path configured; running in "

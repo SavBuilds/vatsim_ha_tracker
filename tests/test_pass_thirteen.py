@@ -136,3 +136,25 @@ class Antimeridian(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PassFourteen(unittest.TestCase):
+    """Review pass 14 (2.0.0b18, 699202c). Each fails on 699202c unless marked as a guard."""
+
+    def test_r70_a_ring_round_a_pole_stays_closed(self):
+        ring = [[-135, 75], [-45, 80], [45, 85], [135, 80], [-135, 75]]
+        box = geo.boundary_from_geojson({"type": "Polygon", "coordinates": [ring]})
+        for tolerance in (0.0, 0.01):
+            out = geo.boundary_to_geojson(box, tolerance)["coordinates"][0]
+            self.assertEqual(out[0], out[-1], tolerance)             # 699202c: (-135, 75) .. (225, 75)
+
+    def test_r66_health_is_published_before_the_first_coverage(self):  # guard for the R66 rule
+        # The R66 hold reads approach status from health, so health must come first.
+        app = make_engine(fetch=serve(a.feed(lon=21.0)), vatspy_boundaries_url=a.BOUNDARIES_URL,
+                          vatspy_dat_url=a.DAT_URL, metar_fallback=False)
+        app._load_geometry_worker()
+        for _ in range(4):
+            app._run_poll_cycle_body()
+        order = [w[0] for w in app.writes]
+        first_coverage = order.index("binary_sensor.vatsim_atc_coverage")
+        self.assertIn("sensor.vatsim_feed_health", order[:first_coverage])

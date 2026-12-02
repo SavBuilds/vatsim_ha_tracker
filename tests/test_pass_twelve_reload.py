@@ -85,7 +85,7 @@ if __name__ == "__main__":
 from test_alerts_with_stubs import Base, alerts_mod, rules as alert_rules  # noqa: E402
 
 
-class CarriedBaseline(Base):
+class _Reloading(Base):
     """The same rules at the sender, quicker: a new sender made on a running Home Assistant with
     what the previous one acted on."""
 
@@ -105,6 +105,9 @@ class CarriedBaseline(Base):
 
     def next_messages(self):
         return [c[2]["message"] for c in self.calls("notify") if c[1] == "mobile_app_example_phone"]
+
+
+class CarriedBaseline(_Reloading):
 
     async def test_after_warming_up_a_different_next_controller_is_announced(self):
         await self.reloaded()
@@ -187,3 +190,107 @@ class CarriedBaseline(Base):
         self.publish(alert_rules.DESTINATION, "in_range", airport="ZZDD", atis_code="A", session="connected")
         await asyncio.sleep(0.05)
         self.assertEqual([c for c in self.calls("notify") if "ATIS" in str(c[2])], [])
+
+
+class PassFourteen(_Reloading):
+    """Review pass 14 (2.0.0b18, 699202c). Each fails on 699202c unless marked as a guard."""
+
+    def health(self, status):
+        self.publish("sensor.vatsim_feed_health", "healthy", app_dep_status=status)
+
+    async def reload_again(self):
+        """A second reload: this sender stops, and a new one starts from what it handed on."""
+        self.alerts.stop()
+        self.hass.later.clear()
+        self.tracker.published = {}
+        self.alerts = alerts_mod.AlertManager(self.hass, self.entry, self.tracker)
+        self.alerts.async_started(self.hass)
+
+    def wait_delays(self):
+        return [d for d, _ in self.hass.later]
+
+    async def test_r66_coverage_without_approach_boundaries_does_not_use_up_the_carry(self):
+        await self.reloaded(coverage_cs="ZZT_APP", confirm=("ZZT_APP", alerts_mod.time.monotonic() + 12.0))
+        self.health("configured_but_empty")
+        self.publish(alert_rules.COVERAGE, "off", controller_callsign=None, last_change_reason="initial_uncontrolled")
+        self.assertEqual(self.hass.later, [])
+        self.health("active")                           # the approach file loads
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZT_APP", last_change_reason="became_controlled")
+        self.assertEqual(len(self.hass.later), 1)
+        self.assertLess(self.wait_delays()[0], 13.0)    # 699202c: a fresh 20 s wait
+
+    async def test_r66_nor_does_a_centre_seen_without_them(self):
+        await self.reloaded(coverage_cs="ZZT_APP")
+        self.health("configured_but_unloaded")
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZA_CTR", last_change_reason="became_controlled")
+        self.assertEqual(self.hass.later, [])           # 699202c: ZZA_CTR "online"
+        self.health("active")
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZT_APP", last_change_reason="controller_changed")
+        self.assertEqual(self.hass.later, [])
+
+    async def test_r66_with_approach_boundaries_in_use_a_gap_is_still_real(self):  # guard
+        await self.reloaded(coverage_cs="ZZT_APP")
+        self.health("active")
+        self.publish(alert_rules.COVERAGE, "off", controller_callsign=None, last_change_reason="initial_uncontrolled")
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZT_APP", last_change_reason="became_controlled")
+        self.assertEqual(self.wait_delays(), [20])
+
+    async def test_r67_a_second_reload_keeps_a_wait_not_yet_resumed(self):
+        await self.reloaded(confirm=("ZZA_CTR", alerts_mod.time.monotonic() + 12.0))
+        await self.reload_again()                       # before coverage was published
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZA_CTR", last_change_reason="became_controlled")
+        self.assertEqual(len(self.hass.later), 1)       # 699202c: none, the wait is lost
+        self.assertLess(self.wait_delays()[0], 13.0)
+
+    async def test_r67_a_second_reload_keeps_what_warm_up_hid(self):
+        await self.reloaded()
+        self.publish(alert_rules.NEXT_SECTOR, "skipped_insufficient_history", controller_callsign=None)
+        self.publish(alert_rules.COVERAGE, "off", controller_callsign=None, last_change_reason="initial_uncontrolled")
+        await self.reload_again()
+        self.publish(alert_rules.NEXT_SECTOR, "differs", controller_callsign="ZZB_CTR")
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.next_messages(), [])      # 699202c: announced again
+
+    async def test_r67_a_second_reload_keeps_the_covering_controller_held_back(self):
+        await self.reloaded()
+        self.health("configured_but_empty")
+        self.publish(alert_rules.COVERAGE, "off", controller_callsign=None, last_change_reason="initial_uncontrolled")
+        await self.reload_again()
+        self.health("active")
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZA_CTR", last_change_reason="became_controlled")
+        self.assertEqual(self.hass.later, [])           # 699202c: "online" again
+
+    async def test_r67_a_second_reload_keeps_the_destination_letter(self):
+        await self.reloaded(destination=("in_range", {"airport": "ZZDD", "atis_code": "A", "session": "connected"}))
+        self.publish(alert_rules.DESTINATION, "no_destination")
+        await self.reload_again()
+        self.publish(alert_rules.PILOT_CONNECTED, "on")
+        self.publish(alert_rules.DESTINATION, "in_range", airport="ZZDD", atis_code="B", session="connected")
+        await asyncio.sleep(0.05)
+        self.assertIn("ZZDD ATIS is now information Bravo.",          # 699202c: not announced
+                      [c[2]["message"] for c in self.calls("notify") if c[1] == "mobile_app_example_phone"])
+
+    async def test_r68_a_carried_wait_is_not_resumed_with_the_alert_off(self):
+        await self.reloaded(confirm=("ZZA_CTR", alerts_mod.time.monotonic() + 12.0))
+        self.alerts.enabled[alert_rules.CONTROLLER_ONLINE] = False
+        self.publish(alert_rules.COVERAGE, "on", controller_callsign="ZZA_CTR", last_change_reason="became_controlled")
+        self.assertEqual(self.hass.later, [])           # 699202c: armed anyway
+
+    async def test_r69_a_departure_board_in_warm_up_keeps_the_destination_letter(self):
+        await self.reloaded(destination=("in_range", {"airport": "ZZDD", "atis_code": "A", "session": "connected"}))
+        self.publish(alert_rules.PILOT_CONNECTED, "on")
+        self.publish(alert_rules.DESTINATION, "departure", airport="ZZAA", atis_code="D", session="connected")
+        self.publish(alert_rules.DESTINATION, "in_range", airport="ZZDD", atis_code="B", session="connected")
+        await asyncio.sleep(0.05)
+        self.assertIn("ZZDD ATIS is now information Bravo.",          # 699202c: not announced
+                      [c[2]["message"] for c in self.calls("notify") if c[1] == "mobile_app_example_phone"])
+
+    async def test_r69_a_new_destination_is_not_a_letter_change(self):  # guard
+        await self.reloaded(destination=("in_range", {"airport": "ZZDD", "atis_code": "A", "session": "connected"}))
+        self.publish(alert_rules.PILOT_CONNECTED, "on")
+        self.publish(alert_rules.DESTINATION, "in_range", airport="ZZEE", atis_code="D", session="connected")
+        self.publish(alert_rules.DESTINATION, "in_range", airport="ZZEE", atis_code="E", session="connected")
+        await asyncio.sleep(0.05)
+        self.assertEqual([c[2]["message"] for c in self.calls("notify")
+                          if c[1] == "mobile_app_example_phone" and "ATIS" in c[2]["message"]],
+                         ["ZZEE ATIS is now information Echo."])

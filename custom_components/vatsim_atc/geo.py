@@ -129,13 +129,22 @@ def _continuous(ring: Ring) -> Ring:
     return tuple(out)
 
 
+def _unwrapped(ring: Ring) -> Ring:
+    """_continuous, unless that leaves the ring open: a ring that winds all the way round in
+    longitude (one drawn round a pole) ends a revolution away from where it starts. That
+    shape is not supported either way; it is kept as drawn, as before 2.0.0b18, rather than
+    published unclosed (review pass 14, R70). Neither boundary source has one."""
+    unwrapped = _continuous(ring)
+    return unwrapped if unwrapped[0] == unwrapped[-1] else ring
+
+
 def _polygon(coords: Sequence) -> Optional[Polygon]:
     if not coords:
         return None
-    exterior = _continuous(_close(coords[0]))
+    exterior = _unwrapped(_close(coords[0]))
     if len(exterior) < 4:
         return None
-    holes = tuple(_continuous(h) for h in (_close(r) for r in coords[1:]) if len(h) >= 4)
+    holes = tuple(_unwrapped(h) for h in (_close(r) for r in coords[1:]) if len(h) >= 4)
     box = _bbox(exterior)
     if box[2] > 180.0:
         # A hole drawn west of the line, inside an outline now unwrapped east past 180.

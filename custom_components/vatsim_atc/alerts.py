@@ -97,17 +97,21 @@ class AlertManager:
         # - the controller covering you: not "online" again;
         # - a controller-online wait still running: carried on for the time it had left, not
         #   dropped and not treated as said (R61);
-        # - the destination's ATIS letter: compared with the first letter shown again (R60).
-        # Each is used once, and none outlives RELOAD_WARMUP_SECONDS after start (R62).
+        # - the destination's ATIS letter: compared with the first letter shown again on the
+        #   same board (R60, R69).
+        # Each is used once, and none outlives RELOAD_WARMUP_SECONDS after start (R62). Until
+        # used, each is handed on again by stop(), so a second reload keeps it (R67).
         self._carried_next: Optional[str] = None
         self._carried_coverage: Optional[str] = None
         self._carried_confirm: Optional[Tuple[str, float]] = None      # (callsign, monotonic deadline)
         self._carried_destination: Optional[Any] = None
         self._carry_until = 0.0
+        self._carried_states: Dict[str, Any] = {}                       # as published before the reload
         if not hass.is_running:
             self._baseline: Dict[str, Any] = {}
         elif carried is not None and time.monotonic() - carried[0] <= BASELINE_MAX_AGE_SECONDS:
             self._baseline = dict(carried[1])
+            self._carried_states = dict(carried[1])
             self._carried_next = rules.next_controller_named(self._baseline.get(rules.NEXT_SECTOR))
             self._carried_coverage = rules.covering_controller(self._baseline.get(rules.COVERAGE))
             self._carried_confirm = carried[2] if len(carried) > 2 else None
@@ -161,9 +165,7 @@ class AlertManager:
         when Home Assistant stops. Safe to call twice."""
         if not self._stopped and self._unsubscribe:
             # Started and listening: hand what it acted on to the sender a reload makes next.
-            self._hass.data.setdefault(BASELINES, {})[self._entry.entry_id] = (
-                time.monotonic(), dict(self._previous),
-                self._confirm_for if self._cancel_confirm is not None else None)
+            self._hass.data.setdefault(BASELINES, {})[self._entry.entry_id] = self._carry_forward()
         self._stopped = True
         for unsubscribe in self._unsubscribe:
             unsubscribe()
@@ -188,6 +190,23 @@ class AlertManager:
 
     # ---- what the engine published -----------------------------------------------------------
 
+    def _carry_forward(self) -> Tuple[float, Dict[str, Any], Optional[Tuple[str, float]]]:
+        """What the next sender needs: what was acted on and the wait still running. Whatever
+        was carried into this sender and not yet used is handed on as it came, not replaced by
+        the warm-up states that hid it (R67)."""
+        previous = dict(self._previous)
+        confirm = self._confirm_for if self._cancel_confirm is not None else None
+        if time.monotonic() <= self._carry_until:
+            if self._carried_coverage is not None:
+                previous[rules.COVERAGE] = self._carried_states.get(rules.COVERAGE)
+            if self._carried_next is not None:
+                previous[rules.NEXT_SECTOR] = self._carried_states.get(rules.NEXT_SECTOR)
+            if self._carried_destination is not None:
+                previous[rules.DESTINATION] = self._carried_destination
+            if confirm is None:
+                confirm = self._carried_confirm
+        return time.monotonic(), previous, confirm
+
     @callback
     def _on_publish(self, source: str) -> None:
         published = self._tracker.published
@@ -202,13 +221,21 @@ class AlertManager:
             self._carried_confirm = None
         if source == rules.COVERAGE:
             if self._carried_coverage is not None or self._carried_confirm is not None:
-                # The tracker publishes coverage only once it is settled, so its first
-                # coverage after a reload is real, uncovered included (R62).
                 covering = rules.covering_controller(new)
-                carried, self._carried_coverage = self._carried_coverage, None
-                confirm, self._carried_confirm = self._carried_confirm, None
+                carried, confirm = self._carried_coverage, self._carried_confirm
+                if covering is None or covering not in (carried, confirm and confirm[0]):
+                    if rules.approach_boundaries_pending(published.get(rules.FEED_HEALTH)):
+                        # Worked out without the approach boundaries: an approach controller
+                        # who is still there reads as someone else or no one. Held until
+                        # they load, or the carry runs out (R66).
+                        return
+                # Otherwise the tracker publishes coverage only once it is settled, so its
+                # first coverage after a reload is real, uncovered included (R62).
+                self._carried_coverage = self._carried_confirm = None
                 if covering is not None and confirm is not None and covering == confirm[0]:
-                    self._start_confirm(covering, max(0.0, confirm[1] - time.monotonic()))
+                    # The switch is read here as on any change (R68).
+                    if self.enabled.get(rules.CONTROLLER_ONLINE, True):
+                        self._start_confirm(covering, max(0.0, confirm[1] - time.monotonic()))
                     return
                 if covering is not None and covering == carried:
                     return                      # the controller who was there before the reload
@@ -228,9 +255,14 @@ class AlertManager:
             self._send(rules.NEXT_CONTROLLER, rules.next_controller_message(old, new))
         elif source == rules.DESTINATION:
             if self._carried_destination is not None:
-                if not rules.atis_shown(new):
-                    return                      # still warming up: no letter to compare yet
-                old, self._carried_destination = self._carried_destination, None
+                board, carried_board = rules.atis_board(new), rules.atis_board(self._carried_destination)
+                if board == carried_board:
+                    # The same board again: its first letter is compared with the one before.
+                    old, self._carried_destination = self._carried_destination, None
+                elif board is not None and board[0] == carried_board[0]:
+                    self._carried_destination = None    # a new destination: nothing to compare
+                # Any other board (departure during warm-up) keeps the carried letter and is
+                # judged on its own, against the state before it (R69).
             pilot = published.get(rules.PILOT_CONNECTED, (None, {}))[0]
             self._send(rules.ATIS_CHANGE, rules.atis_change_message(old, new, pilot == "on"))
 
