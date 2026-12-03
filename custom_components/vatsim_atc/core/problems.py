@@ -42,6 +42,9 @@ NAVDATA_EXPIRED_GRACE_DAYS = 2
 HOLD_METAR = 900
 # The entity that holds speech is missing or unavailable. Speech is silently held meanwhile.
 HOLD_MUTE_GATE = 900
+# The bundled CTAF table or VATSpy's airport list could not be read. Neither fixes itself
+# (the table ships with the integration), so the hold only rides out a load in progress.
+HOLD_ADVISORY_DATA = 300
 
 FEED_UNREACHABLE = "feed_unreachable"
 FEED_STALE = "feed_stale"
@@ -55,10 +58,11 @@ METAR_FAILING = "metar_failing"
 POSITION_NOT_RESTORED = "position_not_restored"
 MUTE_GATE_UNAVAILABLE = "mute_gate_unavailable"
 ALERT_DELIVERY_FAILED = "alert_delivery_failed"
+ADVISORY_DATA_NOT_LOADED = "advisory_data_not_loaded"
 
 ALL = (FEED_UNREACHABLE, FEED_STALE, TRACKER_STALLED, PROCESSING_ERROR, BOUNDARIES_NOT_LOADED,
        APPROACH_BOUNDARIES_NOT_LOADED, NAVDATA_NOT_LOADED, NAVDATA_EXPIRED, METAR_FAILING, POSITION_NOT_RESTORED, MUTE_GATE_UNAVAILABLE,
-       ALERT_DELIVERY_FAILED)
+       ALERT_DELIVERY_FAILED, ADVISORY_DATA_NOT_LOADED)
 # What a push for each problem says. The full text is in the repair itself.
 PUSH_TITLES = {
     FEED_UNREACHABLE: "VATSIM feed has not been reachable since the tracker started",
@@ -73,6 +77,7 @@ PUSH_TITLES = {
     POSITION_NOT_RESTORED: "VATSIM saved aircraft position could not be read",
     MUTE_GATE_UNAVAILABLE: "VATSIM speech is held: the hold entity is unavailable",
     ALERT_DELIVERY_FAILED: "A VATSIM alert could not be delivered",
+    ADVISORY_DATA_NOT_LOADED: "VATSIM airport frequency data did not load",
 }
 # The tracker is not doing its job at all. Everything else is a degraded feature.
 ERRORS = frozenset({FEED_UNREACHABLE, TRACKER_STALLED, PROCESSING_ERROR})
@@ -218,6 +223,12 @@ class ProblemWatch:
         # idle and pending prove nothing: no lookup was wanted, or none has finished.
         if attrs.get("metar_status") in ("ok", "not_found", "disabled"):
             self.healthy.add(METAR_FAILING)
+        advisory = attrs.get("advisory_data_status")
+        if self._held(ADVISORY_DATA_NOT_LOADED, advisory == "error", now, HOLD_ADVISORY_DATA):
+            active[ADVISORY_DATA_NOT_LOADED] = {
+                "error": _text(attrs.get("last_advisory_error"), "no error was recorded")}
+        if advisory == "ready":
+            self.healthy.add(ADVISORY_DATA_NOT_LOADED)
         restore_error = _text(attrs.get("last_aircraft_restore_error"), "")
         if restore_error:
             active[POSITION_NOT_RESTORED] = {"error": restore_error}

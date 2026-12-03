@@ -203,7 +203,7 @@ views:
         action: more-info
       hold_action:
         action: none
-      tooltip: 'On the ground at your filed departure: its ATIS (departure ATIS first). Once airborne: your arrival, once inside the ATIS range (100 nm unless you set destination_range_nm). A typed-in ATIS airport overrides both, connected or not. Tap for the full text.'
+      tooltip: 'On the ground at your filed departure: its ATIS (departure ATIS first). Once airborne: your arrival, once inside the ATIS range (100 nm unless you set destination_range_nm). A typed-in ATIS airport overrides both, connected or not. With no ATC at the airport it shows the frequency to use: UNICOM 122.800, or the published CTAF where VATSIM uses CTAFs. Tap for the full text.'
       extra_styles: |-
         .lbl { font-size: 0.7rem; color: var(--secondary-text-color); letter-spacing: 1px; font-weight: 600; }
         .val { font-variant-numeric: tabular-nums; font-size: 1.5rem; font-weight: 600; color: var(--primary-text-color); line-height: 1.25; }
@@ -258,7 +258,18 @@ views:
           [[[
           const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
           const a = entity ? entity.attributes : {};
-          return a.atis_online && a.atis_text ? `<div class="txt">${esc(a.atis_text)}</div>` : '';
+          // No ATC at the airport: the frequency VATSIM pilots use there (122.800 UNICOM, or the
+          // published CTAF where VATSIM uses CTAFs), and the real-world CTAF as information.
+          let adv = '';
+          if (a.airport_atc === 'offline') {
+            const f = a.advisory_frequency ? esc(a.advisory_frequency) : '';
+            const rw = a.real_world_ctaf && a.advisory_source === 'vatsim_unicom' ? ` (real-world CTAF ${esc(a.real_world_ctaf)})` : '';
+            adv = a.advisory_source === 'published_ctaf' ? `No ATC: CTAF ${f}`
+              : a.advisory_source === 'published_ctaf_unknown' ? 'No ATC: CTAF not known, check the VATSIM AIP'
+              : `No ATC: UNICOM ${f}${rw}`;
+            adv = `<div class="sub">${adv}</div>`;
+          }
+          return adv + (a.atis_online && a.atis_text ? `<div class="txt">${esc(a.atis_text)}</div>` : '');
           ]]]
       visibility:
       - condition: state

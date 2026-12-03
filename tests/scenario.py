@@ -19,7 +19,8 @@ BOUNDARIES = {"type": "FeatureCollection", "features": [
      "geometry": {"type": "MultiPolygon", "coordinates": [square(24, 8, 28, 12)]}},
     {"type": "Feature", "properties": {"id": "ZZCC"}, "geometry": {"type": "Polygon", "coordinates": []}},
 ]}
-DAT = "[FIRs]\nZZAA|Alpha|ZZA|ZZAA\nZZBB|Bravo|ZZB|ZZBB\nZZCC|Gamma|ZZC|ZZCC\n"
+DAT = ("[FIRs]\nZZAA|Alpha|ZZA|ZZAA\nZZBB|Bravo|ZZB|ZZBB\nZZCC|Gamma|ZZC|ZZCC\n"
+       "[Airports]\nZZAD|Alpha Field|10.0|22.0|ZAD|ZZAA|0\nZZOF|Far Field|10.0|40.0||ZZXX|0\n")
 
 
 def feed(lon, lat=10.0, heading=90, groundspeed=480, controllers=("ZZA_CTR", "ZZB_CTR")):

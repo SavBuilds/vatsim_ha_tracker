@@ -44,6 +44,7 @@ from enum import Enum
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from .. import geo
+from . import advisory as advisory_rules
 from . import names as position_names
 from . import polling
 
@@ -212,6 +213,10 @@ LANDED_GROUNDSPEED_KT = 5.0
 LANDED_CONFIRM_POLLS = 5
 # A typed-in airport overrides the automatic choice, connected or not. Blank = automatic.
 ATIS_AIRPORT_OVERRIDE_ENTITY_ID = "input_text.vatsim_atis_airport"
+# Real-world CTAF table bundled with the integration (tools/build_ctaf.py), for the advisory
+# frequency shown when the chosen airport has no ATC (core/advisory.py).
+DEFAULT_CTAF_TABLE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                       "data", "ctaf.csv")
 # Leaves range only this far beyond it, so a holding pattern at the edge does not flap the card.
 DESTINATION_RANGE_HYSTERESIS_NM = 5.0
 # No ATIS online for the airport the card shows, so show its METAR.
@@ -450,6 +455,10 @@ class VatspyRawData:
     boundary_features_by_id: Dict[str, Any]  # raw GeoJSON feature dicts
     # Boundary id -> (base name, country word), for spoken position names (core/names.py).
     names: Dict[str, Tuple[str, str]] = field(default_factory=dict)
+    # ICAO -> advisory_rules.Airport, and ICAO -> approach callsign prefixes, from [Airports].
+    airports: Dict[str, Any] = field(default_factory=dict)
+    approach_prefixes: Dict[str, Any] = field(default_factory=dict)
+    airports_error: Optional[str] = None
 
 
 @dataclass
@@ -694,6 +703,7 @@ class VatsimAtcEngine:
         self.vatspy_boundaries_url = self.args.get("vatspy_boundaries_url", DEFAULT_VATSPY_BOUNDARIES_URL)
         self.vatspy_dat_url = self.args.get("vatspy_dat_url", DEFAULT_VATSPY_DAT_URL)
         self.simaware_boundaries_path = self.args.get("simaware_boundaries_path", DEFAULT_SIMAWARE_BOUNDARIES_PATH)
+        self.ctaf_table_path = self.args.get("ctaf_table_path", DEFAULT_CTAF_TABLE_PATH)
         geometry_refresh_interval_days = float(
             self.args.get("geometry_refresh_interval_days", DEFAULT_GEOMETRY_REFRESH_INTERVAL_DAYS)
         )
@@ -762,6 +772,14 @@ class VatsimAtcEngine:
         self._stopped_polls = 0
         self._ground_altitude_ft: Optional[float] = None
         self._last_atis_list: List[Any] = []
+        # Every controller in the last good feed (all facilities, unlike the coverage filter),
+        # for the airport's ATC check on a republish between polls.
+        self._last_controllers_all: List[Any] = []
+        # Code -> MHz from the bundled table; None until read. The error, if the read failed or
+        # VATSpy.dat listed no airports, for the advisory_data_not_loaded repair.
+        self._ctaf_table: Optional[Dict[str, str]] = None
+        self._ctaf_table_error: Optional[str] = None
+        self._last_advisory_error: Optional[str] = None
         # Touched only on the host loop; fetch threads hand results back via run_in.
         self._metar_cache: Dict[str, Dict[str, Any]] = {}
         # (point, departure, arrival) from the last connected poll, for republishing.
@@ -896,6 +914,8 @@ class VatsimAtcEngine:
         return self._geometry_version_counter
 
     def _load_geometry_worker(self) -> None:
+        if self._ctaf_table is None:
+            self._load_ctaf_table()
         report = SimawareReport()
         try:
             ctr_raw = self._fetch_and_parse_vatspy()
@@ -924,6 +944,7 @@ class VatsimAtcEngine:
         snapshot: GeometrySnapshot = replace(kwargs["snapshot"], version=self._next_geometry_version())
         self._geometry = snapshot
         self._last_simaware_error = kwargs.get("simaware_error")
+        self._update_advisory_error()
         self._last_geometry_refresh_error = None
         self._last_geometry_refresh_error_ts = None
         self._resolved_ctr_cache = {}
@@ -958,6 +979,17 @@ class VatsimAtcEngine:
             # callsign is shown either way. Counted in the log only.
             self.log(f"Could not read position names from VATSpy.dat ({exc}); callsigns only", level="WARNING")
             centre_names = {}
+        try:
+            airports, approach_prefixes = advisory_rules.parse_vatspy_airports(dat_text)
+            if not airports:
+                raise ValueError("VATSpy.dat lists no airports")
+            airports_error = None
+        except Exception as exc:
+            # Fail-soft: coverage does not need the airport list. The airport ATC check then
+            # finds tower and ground by the ICAO code only; watched by advisory_data_not_loaded.
+            airports, approach_prefixes = {}, {}
+            airports_error = f"airports: {type(exc).__name__}: {exc}"[:300]
+            self.log(f"Could not read airports from VATSpy.dat ({exc})", level="WARNING")
 
         boundary_features_by_id: Dict[str, Any] = {}
         for feature in boundaries_geojson.get("features", []):
@@ -996,7 +1028,35 @@ class VatsimAtcEngine:
             prefix_to_boundary_id=prefix_to_boundary_id,
             boundary_features_by_id=boundary_features_by_id,
             names=centre_names,
+            airports=airports,
+            approach_prefixes=approach_prefixes,
+            airports_error=airports_error,
         )
+
+    def _load_ctaf_table(self) -> None:
+        """Runs on the geometry loader thread: a disk read. The result goes back through run_in."""
+        try:
+            with open(self.ctaf_table_path, encoding="utf-8") as fh:
+                table = advisory_rules.parse_ctaf_table(fh.read())
+            error = None
+        except Exception as exc:
+            # Fail-soft: the airport's ATC state and 122.800 still work, only the real-world
+            # CTAF is missing. Watched by the advisory_data_not_loaded repair.
+            table, error = {}, f"CTAF table: {type(exc).__name__}: {exc}"[:300]
+            self.log(f"Could not read the CTAF table ({exc}); real-world CTAFs will not show", level="WARNING")
+        self.run_in(self._apply_ctaf_table, 0, table=table, error=error)
+
+    def _apply_ctaf_table(self, kwargs) -> None:
+        self._ctaf_table = kwargs["table"]
+        self._ctaf_table_error = kwargs["error"]
+        self._update_advisory_error()
+        self._republish_destination()
+
+    def _update_advisory_error(self) -> None:
+        geometry = self._geometry
+        parts = [e for e in (self._ctaf_table_error,
+                             geometry.ctr_raw.airports_error if geometry is not None else None) if e]
+        self._last_advisory_error = "; ".join(parts)[:300] if parts else None
 
     @staticmethod
     def _has_outline(feature: Any) -> bool:
@@ -1727,6 +1787,8 @@ class VatsimAtcEngine:
         self._runtime_unresolved_controller_count = 0
         atis_list = payload.get("atis")
         self._last_atis_list = atis_list if isinstance(atis_list, list) else []
+        controllers_all = payload.get("controllers")
+        self._last_controllers_all = controllers_all if isinstance(controllers_all, list) else []
 
         pilot = self._find_own_pilot(payload)
         if pilot is None:
@@ -1839,6 +1901,13 @@ class VatsimAtcEngine:
             return 0
         return max(0, (datetime.now(timezone.utc).date() - last_day).days)
 
+    def _compute_advisory_data_status(self) -> str:
+        if self._last_advisory_error:
+            return "error"
+        if self._ctaf_table is None or self._geometry is None:
+            return "loading"
+        return "ready"
+
     def _publish_feed_health(
         self, health: FeedHealth, now: float,
         feed_age: Optional[float] = None, timestamp_status: str = "unknown",
@@ -1902,6 +1971,10 @@ class VatsimAtcEngine:
             "last_metar_error": self._last_metar_error,
             "last_metar_error_ts": self._last_metar_error_ts,
             "last_aircraft_restore_error": self._last_aircraft_restore_error,
+            # The CTAF table and VATSpy's airport list, for the advisory frequency.
+            "advisory_data_status": self._compute_advisory_data_status(),
+            "ctaf_code_count": len(self._ctaf_table) if self._ctaf_table else 0,
+            "last_advisory_error": self._last_advisory_error,
             # Entities HA has not accepted after repeated republishes. A zero count
             # and an empty string are dropped in publication; readers use | int(0).
             "publish_unverified_count": len(self._publish_failing()),
@@ -3180,7 +3253,46 @@ class VatsimAtcEngine:
             attrs["weather_source"] = "atis"
         else:
             attrs.update(self._metar_attrs(icao))
+        attrs.update(self._advisory_attrs(icao))
         return attrs
+
+    def _advisory_attrs(self, icao: str) -> Dict[str, Any]:
+        """Whether the airport has ATC, and if not, the frequency to use (core/advisory.py).
+        From the last good feed, so a republish between polls gives the same answer.
+        Fail-soft: an error gives the unknown state and logs, it must not stop the ATIS."""
+        try:
+            geometry = self._geometry
+            ctaf = self._ctaf_table or {}
+            airports = geometry.ctr_raw.airports if geometry is not None else {}
+            approach = geometry.ctr_raw.approach_prefixes if geometry is not None else {}
+            controllers = [c for c in self._last_controllers_all if isinstance(c, dict)]
+            callsign = advisory_rules.local_controller(icao, controllers, airports, approach)
+            area_known = False
+            if callsign is None and geometry is not None:
+                point = self._advisory_airport_point(icao, airports)
+                if point is not None:
+                    area_known = True
+                    relevant = [c for c in controllers
+                                if c.get("facility") in (FACILITY_FSS, FACILITY_APP_DEP, FACILITY_CTR)]
+                    # The field itself, so approach counts whatever the aircraft's altitude.
+                    covering = (self._resolve_best_tracon(point, relevant, geometry)
+                                or self._resolve_ctr_jurisdiction(point, relevant, geometry))
+                    if covering is not None:
+                        callsign = covering[0].get("callsign")
+            return advisory_rules.advisory(icao, callsign, area_known, ctaf)
+        except Exception as exc:
+            self.log(f"Advisory frequency for {icao} failed: {exc}", level="WARNING")
+            return advisory_rules.advisory(icao, None, False, {})
+
+    def _advisory_airport_point(self, icao: str, airports: Dict[str, Any]) -> Optional[Point]:
+        """The airport's position: VATSpy's list first (no setup needed), then local navdata."""
+        airport = airports.get(icao.upper())
+        if airport is not None:
+            return Point(airport.lon, airport.lat)
+        navdata = self._navdata
+        coord = (self._nearest_coord_for_ident(navdata.airport_coords, icao.upper(), None)
+                 if navdata is not None else None)
+        return Point(coord[1], coord[0]) if coord is not None else None
 
     # ---- METAR fallback ---------------------------------------------
 
@@ -3446,7 +3558,9 @@ class VatsimAtcEngine:
                 "distance_nm": None, "atis_online": False, "atis_callsign": None, "atis_code": None,
                 "atis_frequency": None, "atis_text": None, "atis_last_updated": None,
                 "weather_source": "none", "metar_text": None, "metar_source": None,
-                "metar_observed_at": None, "flight_category": None}
+                "metar_observed_at": None, "flight_category": None,
+                "airport_atc": None, "airport_atc_callsign": None, "advisory_frequency": None,
+                "advisory_source": None, "real_world_ctaf": None}
         full.update(attrs)
         # An alert on an ATIS letter change should test this, not only pilot_connected.
         # A failed presence-off write leaves that entity on while this one is accepted; a flag in

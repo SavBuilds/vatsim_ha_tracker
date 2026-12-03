@@ -387,7 +387,8 @@ class Texts(unittest.TestCase):
         wrong = {"last_success_ts": 0, "consecutive_failures": 3, "timestamp_status": "processing_error",
                  "geometry_status": "loading", "navdata_status": "configured_but_empty",
                  "metar_status": "error", "last_aircraft_restore_error": "ValueError: not JSON",
-                 "app_dep_status": "configured_but_empty", "last_simaware_error": "the configured path does not exist"}
+                 "app_dep_status": "configured_but_empty", "last_simaware_error": "the configured path does not exist",
+                 "advisory_data_status": "error", "last_advisory_error": "CTAF table: OSError: gone"}
         outside = {"gate": ("binary_sensor.example_hold", "unavailable"), "delivery_error": "push to x: failed"}
         for elapsed in (0, 3600):
             raised = watch.evaluate(T0 + elapsed, ("unavailable", wrong), True, T0 + elapsed, outside)

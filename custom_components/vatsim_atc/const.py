@@ -1,7 +1,7 @@
 """Constants for the VATSIM ATC Tracker integration. No Home Assistant imports."""
 
 DOMAIN = "vatsim_atc"
-VERSION = "2.0.0b19"
+VERSION = "2.0.0b20"
 PROJECT_URL = "https://github.com/SavBuilds/vatsim_ha_tracker"
 USER_AGENT = f"vatsim_ha_tracker/{VERSION} (+{PROJECT_URL})"
 
@@ -51,7 +51,7 @@ UNRECORDED_ATTRIBUTES = frozenset({
 STABLE_ATTRIBUTES = {
     "binary_sensor.vatsim_atc_coverage": ("controller_callsign",),
     "sensor.vatsim_next_sector": ("controller_callsign",),
-    "sensor.vatsim_destination": ("atis_code",),
+    "sensor.vatsim_destination": ("atis_code", "advisory_frequency"),
 }
 
 

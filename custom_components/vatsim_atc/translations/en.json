@@ -178,6 +178,10 @@
     "alert_delivery_failed": {
       "title": "A VATSIM alert could not be delivered",
       "description": "The last push or spoken alert failed:\n\n{error}\n\nCheck the targets under the integration's Configure button > Alerts: a phone that was renamed, a speaker that is offline or a text-to-speech engine that was removed are the usual causes. Then press Test alert on the VATSIM Tracker device.\n\nThis clears by itself the next time an alert or a test is delivered."
+    },
+    "advisory_data_not_loaded": {
+      "title": "VATSIM airport frequency data did not load",
+      "description": "Part of the data behind the advisory frequency on the ATIS card could not be read.\n\nLast error: {error}\n\nIf the error names the CTAF table, the card still says whether the airport has ATC and gives 122.800 when it has none, but shows no real-world CTAF, and none for Australian airports: the table ships with the integration, so reinstall or update it from HACS and restart Home Assistant. If it names the airports in VATSpy.dat, tower and ground controllers are found by the ICAO code only, so a US tower such as JFK_TWR is missed; that list is read again with the boundaries every week. The exact error is under Settings > System > Logs, search for vatsim_atc."
     }
   }
 }
