@@ -52,10 +52,12 @@ from . import polling
 class FetchError(Exception):
     """A download failed. Raised by Host.http_get for a network error, a timeout or an HTTP error status."""
 
-    def __init__(self, message: str, kind: str = "FetchError", is_timeout: bool = False) -> None:
+    def __init__(self, message: str, kind: str = "FetchError", is_timeout: bool = False,
+                 status: Optional[int] = None) -> None:
         super().__init__(message)
         self.kind = kind              # class name of the underlying error, kept for the health attributes
         self.is_timeout = is_timeout  # a read timeout, which the feed check reports separately
+        self.status = status          # the HTTP status of an error answer, None for no answer
 
 
 class Host:
@@ -213,10 +215,19 @@ LANDED_GROUNDSPEED_KT = 5.0
 LANDED_CONFIRM_POLLS = 5
 # A typed-in airport overrides the automatic choice, connected or not. Blank = automatic.
 ATIS_AIRPORT_OVERRIDE_ENTITY_ID = "input_text.vatsim_atis_airport"
-# Real-world CTAF table bundled with the integration (tools/build_ctaf.py), for the advisory
-# frequency shown when the chosen airport has no ATC (core/advisory.py).
-DEFAULT_CTAF_TABLE_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                       "data", "ctaf.csv")
+# VATSIM's airport data: which station at an airport carries the CTAF (core/advisory.py).
+# Fetched off the main thread for the airport the ATIS card shows, then cached: CTAF
+# assignments change rarely, and one request per airport per AIP_CACHE_SECONDS is plenty.
+AIP_STATIONS_URL = "https://my.vatsim.net/api/v2/aip/airports/{icao}/stations"
+AIP_FETCH_TIMEOUT_SECONDS = 10
+AIP_CACHE_SECONDS = 6 * 3600
+# After a failed lookup. Longer than a poll so an outage is not hammered every 15 s.
+AIP_RETRY_SECONDS = 300
+# A fetch thread that never handed back (one 10 s timeout plus the host's grace) is retried after this.
+AIP_INFLIGHT_STALE_SECONDS = 120
+# aip_status reads idle once no lookup has been wanted for this long, so one old failure
+# cannot hold "error" (and its repair) after the flight.
+AIP_IDLE_AFTER_SECONDS = 1800
 # Leaves range only this far beyond it, so a holding pattern at the edge does not flap the card.
 DESTINATION_RANGE_HYSTERESIS_NM = 5.0
 # No ATIS online for the airport the card shows, so show its METAR.
@@ -703,7 +714,6 @@ class VatsimAtcEngine:
         self.vatspy_boundaries_url = self.args.get("vatspy_boundaries_url", DEFAULT_VATSPY_BOUNDARIES_URL)
         self.vatspy_dat_url = self.args.get("vatspy_dat_url", DEFAULT_VATSPY_DAT_URL)
         self.simaware_boundaries_path = self.args.get("simaware_boundaries_path", DEFAULT_SIMAWARE_BOUNDARIES_PATH)
-        self.ctaf_table_path = self.args.get("ctaf_table_path", DEFAULT_CTAF_TABLE_PATH)
         geometry_refresh_interval_days = float(
             self.args.get("geometry_refresh_interval_days", DEFAULT_GEOMETRY_REFRESH_INTERVAL_DAYS)
         )
@@ -734,6 +744,10 @@ class VatsimAtcEngine:
         )
         # metar_fallback: false turns the METAR fetches off entirely.
         self.metar_fallback = str(self.args.get("metar_fallback", True)).strip().lower() not in (
+            "false", "0", "no", "off", "none", "")
+        # aip_lookup: false turns the VATSIM AIP (CTAF) lookups off. Not in the setup dialog;
+        # the tests use it so unrelated tests start no lookup threads.
+        self.aip_lookup = str(self.args.get("aip_lookup", True)).strip().lower() not in (
             "false", "0", "no", "off", "none", "")
         self.metar_refresh_seconds = max(
             60.0, float(self.args.get("metar_refresh_minutes", DEFAULT_METAR_REFRESH_MINUTES)) * 60)
@@ -775,11 +789,17 @@ class VatsimAtcEngine:
         # Every controller in the last good feed (all facilities, unlike the coverage filter),
         # for the airport's ATC check on a republish between polls.
         self._last_controllers_all: List[Any] = []
-        # Code -> MHz from the bundled table; None until read. The error, if the read failed or
-        # VATSpy.dat listed no airports, for the advisory_data_not_loaded repair.
-        self._ctaf_table: Optional[Dict[str, str]] = None
-        self._ctaf_table_error: Optional[str] = None
+        # VATSpy.dat listed no airports: for the advisory_data_not_loaded repair.
         self._last_advisory_error: Optional[str] = None
+        # VATSIM AIP lookups (_aip_ctaf). Touched only on the host loop; the fetch thread hands
+        # its result back via run_in. Times are monotonic: they only measure elapsed time.
+        self._aip_cache: Dict[str, Tuple[advisory_rules.AipCtaf, float]] = {}
+        self._aip_inflight: Dict[str, float] = {}
+        self._aip_last_attempt: Dict[str, float] = {}
+        self._aip_wanted_mono: Optional[float] = None
+        self._aip_status: Optional[str] = None
+        self._last_aip_error: Optional[str] = None
+        self._last_aip_error_ts: Optional[float] = None     # wall clock, for display only
         # Touched only on the host loop; fetch threads hand results back via run_in.
         self._metar_cache: Dict[str, Dict[str, Any]] = {}
         # (point, departure, arrival) from the last connected poll, for republishing.
@@ -914,8 +934,6 @@ class VatsimAtcEngine:
         return self._geometry_version_counter
 
     def _load_geometry_worker(self) -> None:
-        if self._ctaf_table is None:
-            self._load_ctaf_table()
         report = SimawareReport()
         try:
             ctr_raw = self._fetch_and_parse_vatspy()
@@ -1033,30 +1051,9 @@ class VatsimAtcEngine:
             airports_error=airports_error,
         )
 
-    def _load_ctaf_table(self) -> None:
-        """Runs on the geometry loader thread: a disk read. The result goes back through run_in."""
-        try:
-            with open(self.ctaf_table_path, encoding="utf-8") as fh:
-                table = advisory_rules.parse_ctaf_table(fh.read())
-            error = None
-        except Exception as exc:
-            # Fail-soft: the airport's ATC state and 122.800 still work, only the real-world
-            # CTAF is missing. Watched by the advisory_data_not_loaded repair.
-            table, error = {}, f"CTAF table: {type(exc).__name__}: {exc}"[:300]
-            self.log(f"Could not read the CTAF table ({exc}); real-world CTAFs will not show", level="WARNING")
-        self.run_in(self._apply_ctaf_table, 0, table=table, error=error)
-
-    def _apply_ctaf_table(self, kwargs) -> None:
-        self._ctaf_table = kwargs["table"]
-        self._ctaf_table_error = kwargs["error"]
-        self._update_advisory_error()
-        self._republish_destination()
-
     def _update_advisory_error(self) -> None:
         geometry = self._geometry
-        parts = [e for e in (self._ctaf_table_error,
-                             geometry.ctr_raw.airports_error if geometry is not None else None) if e]
-        self._last_advisory_error = "; ".join(parts)[:300] if parts else None
+        self._last_advisory_error = geometry.ctr_raw.airports_error if geometry is not None else None
 
     @staticmethod
     def _has_outline(feature: Any) -> bool:
@@ -1904,7 +1901,7 @@ class VatsimAtcEngine:
     def _compute_advisory_data_status(self) -> str:
         if self._last_advisory_error:
             return "error"
-        if self._ctaf_table is None or self._geometry is None:
+        if self._geometry is None:
             return "loading"
         return "ready"
 
@@ -1971,10 +1968,13 @@ class VatsimAtcEngine:
             "last_metar_error": self._last_metar_error,
             "last_metar_error_ts": self._last_metar_error_ts,
             "last_aircraft_restore_error": self._last_aircraft_restore_error,
-            # The CTAF table and VATSpy's airport list, for the advisory frequency.
+            # VATSpy's airport list, for the airport's ATC check.
             "advisory_data_status": self._compute_advisory_data_status(),
-            "ctaf_code_count": len(self._ctaf_table) if self._ctaf_table else 0,
             "last_advisory_error": self._last_advisory_error,
+            # VATSIM AIP lookups for the CTAF. Watched by the aip_lookup_failing repair.
+            "aip_status": self._compute_aip_status(time.monotonic()),
+            "last_aip_error": self._last_aip_error,
+            "last_aip_error_ts": self._last_aip_error_ts,
             # Entities HA has not accepted after repeated republishes. A zero count
             # and an empty string are dropped in publication; readers use | int(0).
             "publish_unverified_count": len(self._publish_failing()),
@@ -3262,7 +3262,6 @@ class VatsimAtcEngine:
         Fail-soft: an error gives the unknown state and logs, it must not stop the ATIS."""
         try:
             geometry = self._geometry
-            ctaf = self._ctaf_table or {}
             airports = geometry.ctr_raw.airports if geometry is not None else {}
             approach = geometry.ctr_raw.approach_prefixes if geometry is not None else {}
             controllers = [c for c in self._last_controllers_all if isinstance(c, dict)]
@@ -3279,10 +3278,10 @@ class VatsimAtcEngine:
                                 or self._resolve_ctr_jurisdiction(point, relevant, geometry))
                     if covering is not None:
                         callsign = covering[0].get("callsign")
-            return advisory_rules.advisory(icao, callsign, area_known, ctaf)
+            return advisory_rules.advisory(icao, callsign, area_known, self._aip_ctaf(icao))
         except Exception as exc:
             self.log(f"Advisory frequency for {icao} failed: {exc}", level="WARNING")
-            return advisory_rules.advisory(icao, None, False, {})
+            return advisory_rules.advisory(icao, None, False, None)
 
     def _advisory_airport_point(self, icao: str, airports: Dict[str, Any]) -> Optional[Point]:
         """The airport's position: VATSpy's list first (no setup needed), then local navdata."""
@@ -3293,6 +3292,78 @@ class VatsimAtcEngine:
         coord = (self._nearest_coord_for_ident(navdata.airport_coords, icao.upper(), None)
                  if navdata is not None else None)
         return Point(coord[1], coord[0]) if coord is not None else None
+
+    # ---- VATSIM AIP: the airport's CTAF ------------------------------
+
+    def _aip_ctaf(self, icao: str) -> Optional[advisory_rules.AipCtaf]:
+        """VATSIM's CTAF answer for icao from the cache, and a background lookup when it is due.
+        Never blocks the poll: None until the first answer arrives on a later publish. A failed
+        refresh keeps the last answer, since a CTAF assignment outlives an outage."""
+        icao = (icao or "").strip().upper()
+        if not self.aip_lookup or not re.fullmatch(r"[A-Z0-9]{3,4}", icao):
+            return None
+        now = time.monotonic()
+        self._aip_wanted_mono = now
+        cached = self._aip_cache.get(icao)
+        started = self._aip_inflight.get(icao)
+        stuck = started is not None and now - started > AIP_INFLIGHT_STALE_SECONDS
+        due = cached is None or now - cached[1] >= AIP_CACHE_SECONDS
+        last = self._aip_last_attempt.get(icao)
+        retry_ok = last is None or now - last >= AIP_RETRY_SECONDS
+        if (started is None or stuck) and due and retry_ok:
+            self._aip_last_attempt[icao] = now
+            self._aip_inflight[icao] = now
+            if self._start_loader_thread(lambda: self._fetch_aip_worker(icao), f"vatsim-aip-{icao}") is None:
+                self._aip_inflight.pop(icao, None)   # not running: let a later publish try again
+        return cached[0] if cached else None
+
+    def _fetch_aip_worker(self, icao: str) -> None:
+        """Runs on its own thread. Touches no instance state; the result goes back through
+        run_in so the cache and health fields change only on the host loop."""
+        result: Dict[str, Any] = {"icao": icao, "ctaf": None, "error": None}
+        try:
+            try:
+                text = self.http_get(AIP_STATIONS_URL.format(icao=icao), headers=METAR_HEADERS,
+                                     timeout=AIP_FETCH_TIMEOUT_SECONDS)
+                result["ctaf"] = advisory_rules.parse_aip_stations(text)
+            except FetchError as exc:
+                if getattr(exc, "status", None) == 404:
+                    # The AIP has no entry for the airport: no CTAF assigned, so 122.800.
+                    result["ctaf"] = advisory_rules.NO_CTAF
+                else:
+                    result["error"] = f"{getattr(exc, 'kind', type(exc).__name__)}: {exc}"[:300]
+            except ValueError as exc:
+                result["error"] = f"unreadable answer: {exc}"[:300]
+        except Exception as exc:
+            result["error"] = f"unexpected: {type(exc).__name__}: {exc}"[:300]
+        finally:
+            self.run_in(self._apply_aip_result, 0, result=result)
+
+    def _apply_aip_result(self, kwargs) -> None:
+        r: Dict[str, Any] = kwargs["result"]
+        icao = r["icao"]
+        self._aip_inflight.pop(icao, None)
+        if r.get("ctaf") is not None:
+            self._aip_cache[icao] = (r["ctaf"], time.monotonic())
+            self._aip_status = "ok"
+            self._last_aip_error = None
+            self._last_aip_error_ts = None
+        else:
+            # Fail-soft: the card shows no frequency for the airport (or the last answer, if
+            # there was one). Watched by the aip_lookup_failing repair through aip_status.
+            self._aip_status = "error"
+            self._last_aip_error = f"{icao}: {r.get('error')}"
+            self._last_aip_error_ts = time.time()
+            self.log(f"VATSIM AIP lookup failed for {icao}: {r.get('error')}", level="WARNING")
+        self._republish_destination()
+
+    def _compute_aip_status(self, now_mono: float) -> str:
+        """disabled, idle (no lookup wanted recently), pending (wanted, no answer yet), ok, error."""
+        if not self.aip_lookup:
+            return "disabled"
+        if self._aip_wanted_mono is None or now_mono - self._aip_wanted_mono > AIP_IDLE_AFTER_SECONDS:
+            return "idle"
+        return self._aip_status or "pending"
 
     # ---- METAR fallback ---------------------------------------------
 
@@ -3560,8 +3631,12 @@ class VatsimAtcEngine:
                 "weather_source": "none", "metar_text": None, "metar_source": None,
                 "metar_observed_at": None, "flight_category": None,
                 "airport_atc": None, "airport_atc_callsign": None, "advisory_frequency": None,
-                "advisory_source": None, "real_world_ctaf": None}
+                "advisory_source": None, "ctaf_frequency": None, "ctaf_station": None}
         full.update(attrs)
+        # Whether the pilot should be on this airport's advisory frequency now (core/advisory.py).
+        # Derived here, after distance_nm is set, so every publish path agrees.
+        full["advisory_in_use"] = advisory_rules.advisory_in_use(
+            full.get("airport_atc"), full.get("advisory_frequency"), full.get("distance_nm"))
         # An alert on an ATIS letter change should test this, not only pilot_connected.
         # A failed presence-off write leaves that entity on while this one is accepted; a flag in
         # the same write as the letter cannot disagree with it. A string, because some hosts

@@ -42,9 +42,12 @@ NAVDATA_EXPIRED_GRACE_DAYS = 2
 HOLD_METAR = 900
 # The entity that holds speech is missing or unavailable. Speech is silently held meanwhile.
 HOLD_MUTE_GATE = 900
-# The bundled CTAF table or VATSpy's airport list could not be read. Neither fixes itself
-# (the table ships with the integration), so the hold only rides out a load in progress.
+# VATSpy's airport list could not be read. It is read again only with the weekly boundary
+# refresh, so the hold only rides out a load in progress.
 HOLD_ADVISORY_DATA = 300
+# VATSIM AIP lookups for the airport's CTAF have failed for this long. One failed lookup, or a
+# short outage of my.vatsim.net, is not it; the retry is every 5 minutes.
+HOLD_AIP = 900
 
 FEED_UNREACHABLE = "feed_unreachable"
 FEED_STALE = "feed_stale"
@@ -59,10 +62,11 @@ POSITION_NOT_RESTORED = "position_not_restored"
 MUTE_GATE_UNAVAILABLE = "mute_gate_unavailable"
 ALERT_DELIVERY_FAILED = "alert_delivery_failed"
 ADVISORY_DATA_NOT_LOADED = "advisory_data_not_loaded"
+AIP_LOOKUP_FAILING = "aip_lookup_failing"
 
 ALL = (FEED_UNREACHABLE, FEED_STALE, TRACKER_STALLED, PROCESSING_ERROR, BOUNDARIES_NOT_LOADED,
        APPROACH_BOUNDARIES_NOT_LOADED, NAVDATA_NOT_LOADED, NAVDATA_EXPIRED, METAR_FAILING, POSITION_NOT_RESTORED, MUTE_GATE_UNAVAILABLE,
-       ALERT_DELIVERY_FAILED, ADVISORY_DATA_NOT_LOADED)
+       ALERT_DELIVERY_FAILED, ADVISORY_DATA_NOT_LOADED, AIP_LOOKUP_FAILING)
 # What a push for each problem says. The full text is in the repair itself.
 PUSH_TITLES = {
     FEED_UNREACHABLE: "VATSIM feed has not been reachable since the tracker started",
@@ -77,7 +81,8 @@ PUSH_TITLES = {
     POSITION_NOT_RESTORED: "VATSIM saved aircraft position could not be read",
     MUTE_GATE_UNAVAILABLE: "VATSIM speech is held: the hold entity is unavailable",
     ALERT_DELIVERY_FAILED: "A VATSIM alert could not be delivered",
-    ADVISORY_DATA_NOT_LOADED: "VATSIM airport frequency data did not load",
+    ADVISORY_DATA_NOT_LOADED: "VATSIM airport list did not load",
+    AIP_LOOKUP_FAILING: "VATSIM CTAF lookups are failing",
 }
 # The tracker is not doing its job at all. Everything else is a degraded feature.
 ERRORS = frozenset({FEED_UNREACHABLE, TRACKER_STALLED, PROCESSING_ERROR})
@@ -229,6 +234,10 @@ class ProblemWatch:
                 "error": _text(attrs.get("last_advisory_error"), "no error was recorded")}
         if advisory == "ready":
             self.healthy.add(ADVISORY_DATA_NOT_LOADED)
+        if self._held(AIP_LOOKUP_FAILING, attrs.get("aip_status") == "error", now, HOLD_AIP):
+            active[AIP_LOOKUP_FAILING] = {"error": _text(attrs.get("last_aip_error"), "no error was recorded")}
+        if attrs.get("aip_status") == "ok":
+            self.healthy.add(AIP_LOOKUP_FAILING)
         restore_error = _text(attrs.get("last_aircraft_restore_error"), "")
         if restore_error:
             active[POSITION_NOT_RESTORED] = {"error": restore_error}

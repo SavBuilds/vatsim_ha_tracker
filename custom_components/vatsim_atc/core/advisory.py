@@ -1,34 +1,41 @@
 """Which frequency to use at an airport with no ATC online. No Home Assistant imports.
 
-The VATSIM Code of Conduct (B5) says pilots in unstaffed airspace use the designated advisory
-frequency, and 122.800 where no discrete advisory frequencies are in use. Most of the network
-uses 122.800, not the real-world CTAF: other pilots will not be listening on the real one. The
-Australia Pacific division has used published aerodrome CTAFs since 1 June 2026. The full
-list of places with discrete frequencies is in a Code of Conduct companion document that is
-not published as data, so DISCRETE_CTAF_PREFIXES holds only what has been confirmed. Anywhere
-else gets 122.800 and the real-world CTAF as information only.
+VATSIM's own airport data (the AIP at my.vatsim.net, the same source a pilot client answers
+`.ctaf` from) marks the station whose frequency is the CTAF there. Several divisions use the
+published CTAF this way, the US among them since March 2024. An airport the AIP gives no CTAF
+for uses UNICOM 122.800, the Code of Conduct (B5) default. No CTAF list ships with the
+integration: a bundled real-world table gave frequencies VATSIM pilots are not on.
 
 "ATC online" for an airport means a delivery, ground or tower controller for it, or an
 approach or centre controller whose area covers it (VATSIM staffs top-down). The area part is
 worked out by the engine, which owns the boundaries; this module takes its answer as input.
 """
-import csv
-import io
+import json
 from typing import Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
 UNICOM_MHZ = "122.800"
-# ICAO prefixes where VATSIM uses the published CTAF. "Y": Australia (VATPAC, from 1 June 2026).
-DISCRETE_CTAF_PREFIXES: Tuple[str, ...] = ("Y",)
+# An uncovered pilot this close to the airport is on its advisory frequency: the usual
+# "report 10 miles out" for an uncontrolled field. Further out, 122.800 en route.
+ADVISORY_RANGE_NM = 10.0
 # VATSIM feed facility numbers for positions at one airport.
 FACILITY_DEL, FACILITY_GND, FACILITY_TWR = 2, 3, 4
 LOCAL_FACILITIES = frozenset({FACILITY_DEL, FACILITY_GND, FACILITY_TWR})
 FACILITY_APP_DEP = 5
 
 ATC_ONLINE, ATC_OFFLINE, ATC_UNKNOWN = "online", "offline", "unknown"
+SOURCE_CTAF = "vatsim_ctaf"
 SOURCE_UNICOM = "vatsim_unicom"
-SOURCE_CTAF = "published_ctaf"
-# In a CTAF region with no CTAF in the data: no frequency is shown rather than a guess.
-SOURCE_CTAF_UNKNOWN = "published_ctaf_unknown"
+# VATSIM's airport data has not answered yet, or failed: no frequency rather than a guess.
+SOURCE_UNKNOWN = "unknown"
+
+
+class AipCtaf(NamedTuple):
+    """What VATSIM's airport data says about one airport's CTAF."""
+    frequency: Optional[str]    # None: the airport has no CTAF station, so 122.800
+    station: Optional[str]      # the station that carries it, e.g. ZZAD_TWR
+
+
+NO_CTAF = AipCtaf(None, None)
 
 
 class Airport(NamedTuple):
@@ -75,22 +82,33 @@ def parse_vatspy_airports(dat_text: str) -> Tuple[Dict[str, Airport], Dict[str, 
     return airports, {k: frozenset(v) for k, v in approach.items()}
 
 
-def parse_ctaf_table(text: str) -> Dict[str, str]:
-    """The bundled table (tools/build_ctaf.py): '#' comments, a 'code,mhz' header, then rows.
-    Raises ValueError on a file with no usable row, so a broken file is reported, not used."""
-    table: Dict[str, str] = {}
-    rows = csv.reader(io.StringIO(text))
-    for row in rows:
-        if not row or row[0].startswith("#") or row[0] == "code":
+def parse_aip_stations(text: str) -> AipCtaf:
+    """Body of GET /api/v2/aip/airports/{icao}/stations: {"data": [{"callsign", "name",
+    "frequency", "ctaf"}, ...]}. The station flagged ctaf true carries the CTAF.
+
+    Raises ValueError for a body of another shape, and for a flagged station whose frequency
+    cannot be read: either would otherwise read as "no CTAF" and give 122.800 where VATSIM
+    pilots are on something else. Two flagged stations give the first by callsign, so the
+    answer does not depend on the order the API lists them in."""
+    doc = json.loads(text)
+    if not isinstance(doc, dict) or "data" not in doc:
+        raise ValueError("not a VATSIM AIP stations answer")
+    stations = doc["data"] if doc["data"] is not None else []
+    if not isinstance(stations, list):
+        raise ValueError("VATSIM AIP stations is not a list")
+    flagged: List[Tuple[str, str]] = []
+    for station in stations:
+        if not isinstance(station, dict) or station.get("ctaf") is not True:
             continue
-        if len(row) < 2:
-            continue
-        freq = normalise_mhz(row[1])
-        if freq is not None and row[0].strip():
-            table[row[0].strip().upper()] = freq
-    if not table:
-        raise ValueError("the CTAF table has no usable rows")
-    return table
+        callsign = str(station.get("callsign") or "").strip().upper()
+        freq = normalise_mhz(station.get("frequency"))
+        if freq is None:
+            raise ValueError(f"CTAF station {callsign or '?'} has no usable frequency")
+        flagged.append((callsign, freq))
+    if not flagged:
+        return NO_CTAF
+    callsign, freq = sorted(flagged)[0]
+    return AipCtaf(freq, callsign or None)
 
 
 def normalise_mhz(text) -> Optional[str]:
@@ -127,32 +145,38 @@ def local_controller(icao: str, controllers: Iterable[Mapping], airports: Mappin
     return sorted(found)[0] if found else None
 
 
-def in_ctaf_region(icao: str) -> bool:
-    return icao.upper().startswith(DISCRETE_CTAF_PREFIXES)
-
-
 def advisory(icao: str, atc_callsign: Optional[str], area_known: bool,
-             ctaf: Mapping[str, str]) -> Dict[str, Optional[str]]:
+             aip: Optional[AipCtaf]) -> Dict[str, Optional[str]]:
     """The attributes for one airport.
 
     atc_callsign is who covers it (local_controller, else the engine's area check), None for
     nobody. area_known is False while the boundaries are not loaded: nobody found then proves
     nothing, so the state is unknown and no frequency is given (a wrong "offline" would send a
-    pilot to UNICOM under a controller)."""
-    real = ctaf.get(icao.upper())
+    pilot to UNICOM under a controller). aip is VATSIM's answer for the airport, None while
+    it is not known (pending or failing): offline then gives no frequency, not 122.800."""
     out: Dict[str, Optional[str]] = {"airport_atc": ATC_UNKNOWN, "airport_atc_callsign": None,
                                      "advisory_frequency": None, "advisory_source": None,
-                                     "real_world_ctaf": real}
+                                     "ctaf_frequency": aip.frequency if aip else None,
+                                     "ctaf_station": aip.station if aip else None}
     if atc_callsign:
         out.update(airport_atc=ATC_ONLINE, airport_atc_callsign=atc_callsign)
         return out
     if not area_known:
         return out
     out["airport_atc"] = ATC_OFFLINE
-    if in_ctaf_region(icao):
-        out["advisory_source"] = SOURCE_CTAF if real else SOURCE_CTAF_UNKNOWN
-        out["advisory_frequency"] = real
+    if aip is None:
+        out["advisory_source"] = SOURCE_UNKNOWN
+    elif aip.frequency:
+        out.update(advisory_source=SOURCE_CTAF, advisory_frequency=aip.frequency)
     else:
-        out["advisory_source"] = SOURCE_UNICOM
-        out["advisory_frequency"] = UNICOM_MHZ
+        out.update(advisory_source=SOURCE_UNICOM, advisory_frequency=UNICOM_MHZ)
     return out
+
+
+def advisory_in_use(airport_atc: Optional[str], frequency: Optional[str],
+                    distance_nm: Optional[float]) -> str:
+    """"on" when a pilot at distance_nm from the airport should be on its advisory frequency:
+    the airport has no ATC, the frequency is known and the pilot is within ADVISORY_RANGE_NM.
+    A string, because some hosts drop False."""
+    near = distance_nm is not None and distance_nm <= ADVISORY_RANGE_NM
+    return "on" if airport_atc == ATC_OFFLINE and frequency and near else "off"

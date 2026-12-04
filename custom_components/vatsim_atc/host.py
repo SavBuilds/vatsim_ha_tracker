@@ -109,8 +109,11 @@ class LoopHost(Host):
         except FetchError:
             raise
         except Exception as exc:  # whatever the HTTP client raised, reported the engine's way
+            # aiohttp's ClientResponseError (raise_for_status) carries the HTTP status as .status.
+            status = getattr(exc, "status", None)
             raise FetchError(str(exc) or type(exc).__name__, kind=type(exc).__name__,
-                             is_timeout=isinstance(exc, (asyncio.TimeoutError, TimeoutError))) from exc
+                             is_timeout=isinstance(exc, (asyncio.TimeoutError, TimeoutError)),
+                             status=status if isinstance(status, int) else None) from exc
 
     # ---- Used by the integration ---------------------------------------------------------
 

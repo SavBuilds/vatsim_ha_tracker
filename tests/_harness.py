@@ -85,6 +85,8 @@ def make_engine(fetch=None, **args):
     host = type("Host_", (FakeHost,), {"fetch": staticmethod(fetch) if fetch else None})
     tracker = type("Tracker", (engine.VatsimAtcEngine, host), {})
     args.setdefault("vatsim_cid", 1234567)
+    # No VATSIM AIP lookup threads unless a test asks for them (tests/test_advisory.py does).
+    args.setdefault("aip_lookup", False)
     app = tracker(args)
     app._load_config()
     app._init_state()

@@ -97,7 +97,7 @@ views:
         action: more-info
       hold_action:
         action: none
-      tooltip: 'Left: the controller covering you now (UNICOM 122.800 if none). Right: the controller at the position projected ahead on your current heading and groundspeed.'
+      tooltip: 'Left: the controller covering you now; with none, the CTAF within 10 nm of an airport that has one, else UNICOM 122.800. Right: the controller at the position projected ahead on your current heading and groundspeed.'
       extra_styles: |-
         .lbl { font-size: 0.7rem; color: var(--secondary-text-color); letter-spacing: 1px; font-weight: 600; }
         .val { font-variant-numeric: tabular-nums; font-size: 1.5rem; font-weight: 600; color: var(--primary-text-color); line-height: 1.25; }
@@ -141,7 +141,15 @@ views:
             s = a.controller_name && a.controller_callsign
               ? `${esc(a.controller_name)} <span class="dim">${esc(a.controller_callsign)}</span>`
               : esc(a.controller_callsign || 'Controller online');
-          } else { f = '122.800'; c = 'var(--blue-grey-color, #607d8b)'; s = 'UNICOM, no ATC covers you'; }
+          } else {
+            // Within 10 nm of an airport with no ATC: its advisory frequency (CTAF, or 122.800
+            // where VATSIM lists none). Elsewhere: UNICOM 122.800.
+            const d = states['sensor.vatsim_tracker_destination'];
+            const da = d ? d.attributes : {};
+            if (da.advisory_in_use === 'on' && da.advisory_source === 'vatsim_ctaf') {
+              f = esc(da.advisory_frequency); c = 'var(--blue-grey-color, #607d8b)'; s = `CTAF ${esc(da.airport || '')}, no ATC`;
+            } else { f = '122.800'; c = 'var(--blue-grey-color, #607d8b)'; s = 'UNICOM, no ATC covers you'; }
+          }
           return `<div class="lbl">ACTIVE COMM</div><div class="big" style="color: ${c}">${f}</div><div class="sub">${s}</div>`;
           ]]]
         arr: |-
@@ -258,15 +266,14 @@ views:
           [[[
           const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
           const a = entity ? entity.attributes : {};
-          // No ATC at the airport: the frequency VATSIM pilots use there (122.800 UNICOM, or the
-          // published CTAF where VATSIM uses CTAFs), and the real-world CTAF as information.
+          // No ATC at the airport: the frequency VATSIM pilots use there, from VATSIM's own
+          // airport data (the CTAF, or UNICOM 122.800 where it lists none).
           let adv = '';
           if (a.airport_atc === 'offline') {
             const f = a.advisory_frequency ? esc(a.advisory_frequency) : '';
-            const rw = a.real_world_ctaf && a.advisory_source === 'vatsim_unicom' ? ` (real-world CTAF ${esc(a.real_world_ctaf)})` : '';
-            adv = a.advisory_source === 'published_ctaf' ? `No ATC: CTAF ${f}`
-              : a.advisory_source === 'published_ctaf_unknown' ? 'No ATC: CTAF not known, check the VATSIM AIP'
-              : `No ATC: UNICOM ${f}${rw}`;
+            adv = a.advisory_source === 'vatsim_ctaf' ? `No ATC: CTAF ${f}`
+              : a.advisory_source === 'vatsim_unicom' ? `No ATC: UNICOM ${f}`
+              : 'No ATC: CTAF not known yet, use .ctaf in your pilot client';
             adv = `<div class="sub">${adv}</div>`;
           }
           return adv + (a.atis_online && a.atis_text ? `<div class="txt">${esc(a.atis_text)}</div>` : '');
@@ -389,7 +396,13 @@ views:
           else if (!cov || !['on', 'off'].includes(cov.state)) { t = 'NO ATC DATA'; f = '---.---'; c = 'var(--secondary-text-color)'; }
           else if (!on) { t = 'OFFLINE'; f = '---.---'; c = 'var(--secondary-text-color)'; }
           else if (cov.state === 'on') { t = 'ATC ONLINE'; f = cov.attributes.frequency ? esc(cov.attributes.frequency) : '---.---'; c = 'var(--green-color, #4caf50)'; }
-          else { t = 'UNICOM'; f = '122.800'; c = 'var(--blue-grey-color, #607d8b)'; }
+          else {
+            const d = states['sensor.vatsim_tracker_destination'];
+            const da = d ? d.attributes : {};
+            if (da.advisory_in_use === 'on' && da.advisory_source === 'vatsim_ctaf') { t = 'CTAF'; f = esc(da.advisory_frequency); }
+            else { t = 'UNICOM'; f = '122.800'; }
+            c = 'var(--blue-grey-color, #607d8b)';
+          }
           return `<div class="badge" style="border-color: ${c}; background: color-mix(in srgb, ${c} 15%, transparent)">`
             + `<div class="blbl" style="color: ${c}">${t}</div><div class="bfreq">${f}</div></div>`;
           ]]]

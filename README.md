@@ -6,7 +6,7 @@ It is a custom integration: one install, one setup dialog that asks for your VAT
 
 Needs Home Assistant 2026.10 or later.
 
-**Status: beta (2.0.0b20).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
+**Status: beta (2.0.0b21).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
 
 ---
 
@@ -35,11 +35,11 @@ Needs Home Assistant 2026.10 or later.
 **Airport ATIS**
 - On the ground at your filed departure: the departure ATIS. Airborne and within 100 nm of your arrival: the arrival ATIS. Or type any airport into the ATIS airport box to pin it, connected or not.
 - When the airport has no ATIS online, its METAR, with the flight category.
-- When the airport has no ATC online, the frequency to use. On VATSIM that is UNICOM 122.800 (Code of Conduct B5), not the real-world CTAF, except where VATSIM uses published CTAFs: Australia (VATPAC, since 1 June 2026) is the only such place built in. The real-world CTAF is shown beside it as information, from a table of about 6,000 airports built from OurAirports. "No ATC" means no delivery, ground or tower for the airport, and no approach or centre whose area covers it; an approach controller is found by area only when a SimAware file is set, otherwise only when its callsign names the airport.
+- When the airport has no ATC online, the frequency to use: the CTAF VATSIM lists for it, the same one your pilot client's `.ctaf` command gives, or UNICOM 122.800 (Code of Conduct B5) where VATSIM lists none. It comes from VATSIM's own airport data (the AIP at my.vatsim.net), looked up once per airport and kept for six hours. Until the first answer arrives, or while lookups fail, the card says the CTAF is not known rather than guessing. Within 10 nm of that airport with nobody covering you, the dashboard's active frequency shows the CTAF instead of 122.800. "No ATC" means no delivery, ground or tower for the airport, and no approach or centre whose area covers it; an approach controller is found by area only when a SimAware file is set, otherwise only when its callsign names the airport.
 
 **Health**
 - One diagnostic sensor reports feed age, the state of boundaries, navigation data and NAT tracks, the navigation data cycle and its expiry, and the last errors. Everything fails soft and says so there.
-- Problems you should know about are raised as **Repairs** (Settings > System > Repairs) with no setup: the feed cannot be reached or has gone stale, the tracker has stopped, sector boundaries, approach boundaries or navigation data did not load, navigation data has expired, METAR lookups keep failing, an alert could not be delivered, the airport frequency data did not load. Each one says what to check and clears itself when the problem is gone.
+- Problems you should know about are raised as **Repairs** (Settings > System > Repairs) with no setup: the feed cannot be reached or has gone stale, the tracker has stopped, sector boundaries, approach boundaries or navigation data did not load, navigation data has expired, METAR lookups keep failing, an alert could not be delivered, VATSIM's airport list did not load, CTAF lookups keep failing. Each one says what to check and clears itself when the problem is gone.
 
 **Alerts**
 - Pushed and spoken, with no YAML: a controller came online covering you, the next controller ahead changed, the ATIS letter changed. See "Alerts" below.
@@ -100,7 +100,7 @@ All belong to the device **VATSIM Tracker**. The ids below are the defaults.
 | `device_tracker.vatsim_tracker_aircraft` | position | `callsign`, `altitude_ft`, `groundspeed_kt`, `heading_deg`, `session_active`, `last_seen_ts` |
 | `binary_sensor.vatsim_tracker_atc_coverage` | on while a controller covers you | `controller_callsign`, `controller_name` (for example Miami Center), `frequency`, `polygon_id`, `boundary_geojson` |
 | `sensor.vatsim_tracker_next_sector` | result of the lookahead | `result_kind`, `next_controller_callsign`, `next_controller_name`, `next_frequency`, `eta_text`, `eta_minutes`, `eta_distance_nm`, `next_boundary_geojson` |
-| `sensor.vatsim_tracker_destination` | which airport the ATIS card shows | `atis_online`, `atis_code`, `atis_frequency`, `range_nm`, `session`, the METAR fields, and `airport_atc` (`online`, `offline`, `unknown`), `airport_atc_callsign`, `advisory_frequency`, `advisory_source` (`vatsim_unicom`, `published_ctaf`, `published_ctaf_unknown`), `real_world_ctaf` |
+| `sensor.vatsim_tracker_destination` | which airport the ATIS card shows | `atis_online`, `atis_code`, `atis_frequency`, `range_nm`, `session`, the METAR fields, and `airport_atc` (`online`, `offline`, `unknown`), `airport_atc_callsign`, `advisory_frequency`, `advisory_source` (`vatsim_ctaf`, `vatsim_unicom`, `unknown`), `ctaf_frequency` and `ctaf_station` (what VATSIM lists, whatever the ATC state), `advisory_in_use` (`on` within 10 nm of the airport when it has no ATC) |
 | `sensor.vatsim_tracker_flight_route` | state of the route line | `departure`, `arrival`, `resolved_waypoint_count`, `unresolved_token_count`, `route_geojson` |
 | `sensor.vatsim_tracker_session_track` | state of the track | `point_count`, `track_geojson` |
 | `sensor.vatsim_tracker_online_atc_boundaries` | number of controllers drawn | `all_boundaries_geojson` |
@@ -150,7 +150,7 @@ Alerts are part of the integration. There is nothing to copy and no YAML to edit
 
 ## Troubleshooting
 
-- **A repair named "VATSIM ..." appeared.** Open it: it says what is wrong and what to check, and it disappears by itself once fixed. Each is raised after a delay, so a slow start or one missed download raises nothing: feed not reachable since start 10 minutes; feed not updating 3 minutes while you are connected and 15 otherwise; tracker stopped 5 minutes; processing, boundary, approach boundary, navigation data and airport frequency data failures 5 minutes after the failure, or 30 minutes for a first load that is still running; expired navigation data on the second day after the cycle's last day. The delays are counted from when the integration first notices the condition, and it checks every 30 seconds, so a repair can appear up to a minute later than these figures. Reloading the integration clears its repairs, and any that still apply come back after the same delay: something that reloads it every few minutes, such as a "self-healing" automation, keeps the ones that have a delay from ever appearing.
+- **A repair named "VATSIM ..." appeared.** Open it: it says what is wrong and what to check, and it disappears by itself once fixed. Each is raised after a delay, so a slow start or one missed download raises nothing: feed not reachable since start 10 minutes; feed not updating 3 minutes while you are connected and 15 otherwise; tracker stopped 5 minutes; processing, boundary, approach boundary, navigation data and airport list failures 5 minutes after the failure, or 30 minutes for a first load that is still running; CTAF lookups 15 minutes; expired navigation data on the second day after the cycle's last day. The delays are counted from when the integration first notices the condition, and it checks every 30 seconds, so a repair can appear up to a minute later than these figures. Reloading the integration clears its repairs, and any that still apply come back after the same delay: something that reloads it every few minutes, such as a "self-healing" automation, keeps the ones that have a delay from ever appearing.
 - **Feed health is not `healthy`.** Open the entity: the attributes name what is wrong and carry the last error text.
 - **No route line.** `navdata_status` on the feed health sensor says whether navigation data is `active`, `disabled` (no folder set), `configured_but_empty` (the folder holds none of the four files) or `expired`.
 - **An approach controller alone reads as uncontrolled.** `app_dep_status` is not `active`: no SimAware file is set, or it could not be read.
@@ -161,11 +161,10 @@ Alerts are part of the integration. There is nothing to copy and no YAML to edit
 
 ## Data and privacy
 
-- **What it fetches**, every 15 seconds while Home Assistant runs, timed to just after each update of the public VATSIM data feed and never more often than VATSIM asks: the feed itself. Periodically: the VAT-Spy boundary files and natTrak. On demand: a METAR from VATSIM, falling back to aviationweather.gov. Each request carries a User-Agent naming this project. Nothing is sent anywhere else.
+- **What it fetches**, every 15 seconds while Home Assistant runs, timed to just after each update of the public VATSIM data feed and never more often than VATSIM asks: the feed itself. Periodically: the VAT-Spy boundary files and natTrak. On demand: a METAR from VATSIM, falling back to aviationweather.gov, and the CTAF for the airport on the ATIS card from VATSIM's airport data (my.vatsim.net), which sees only that airport's code. Each request carries a User-Agent naming this project. Nothing is sent anywhere else.
 - **What it stores**: your CID in the integration's configuration, and your aircraft's last position, callsign and CID in a file under `.storage`. The aircraft tracker's state, including callsign and position, goes into your Home Assistant database like any other entity.
 - **Your CID and callsign appear in entity attributes.** Remove them before sharing a screenshot. On VATSIM a callsign, a date and a route are enough to identify the account that flew it.
 - VAT-Spy and SimAware boundaries are CC BY-SA 4.0. If you publish a map drawn from them, credit those projects. See `THIRD_PARTY_NOTICES.md`.
-- The real-world CTAF table (`custom_components/vatsim_atc/data/ctaf.csv`) is built from OurAirports, which is public domain. It is crowdsourced and is not for real-world navigation. It is rebuilt before a release with `tools/build_ctaf.py`.
 
 ---
 

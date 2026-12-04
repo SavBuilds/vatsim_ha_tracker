@@ -1,10 +1,8 @@
-"""The advisory frequency for an airport with no ATC (core/advisory.py, its engine wiring, its
-repair and tools/build_ctaf.py). Invented airports, callsigns and frequencies only."""
-import csv
+"""The advisory frequency for an airport with no ATC (core/advisory.py, its engine wiring and
+its repairs). Invented airports, callsigns and frequencies only."""
+import json
 import os
-import subprocess
 import sys
-import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -13,6 +11,7 @@ from _harness import PACKAGE_DIR, ROOT, load, make_engine  # noqa: E402
 
 advisory = load("core.advisory")
 problems = load("core.problems")
+engine_mod = load("core.engine")
 
 DAT = ("[FIRs]\nZZAA|Alpha|ZZA|ZZAA\n"
        "[Airports]\n"
@@ -26,6 +25,11 @@ def ctrl(callsign, facility):
     return {"callsign": callsign, "facility": facility, "frequency": "199.998"}
 
 
+def stations(*rows):
+    """A VATSIM AIP stations answer: rows of (callsign, frequency, ctaf)."""
+    return json.dumps({"data": [{"callsign": c, "name": c, "frequency": f, "ctaf": t} for c, f, t in rows]})
+
+
 class Parsing(unittest.TestCase):
     def test_airports_give_own_prefixes_and_pseudo_lines_give_approach_prefixes(self):
         airports, approach = advisory.parse_vatspy_airports(DAT)
@@ -35,11 +39,36 @@ class Parsing(unittest.TestCase):
         self.assertEqual(airports["ZZAD"].prefixes, frozenset({"ZZAD"}))
         self.assertNotIn("ZZBAD", airports)          # a position that is not a number is skipped
 
-    def test_ctaf_table_normalises_and_refuses_a_file_with_no_rows(self):
-        table = advisory.parse_ctaf_table("# comment\ncode,mhz\nzzad,122.7\nZZAE,999\nZZAF,\n")
-        self.assertEqual(table, {"ZZAD": "122.700"})
-        with self.assertRaises(ValueError):
-            advisory.parse_ctaf_table("# only a header\ncode,mhz\n")
+    def test_the_flagged_station_is_the_ctaf(self):
+        text = stations(("ZZB_CTR", "127.125", False), ("ZZB_TWR", "123.075", True), ("ZZB_GND", "121.625", False))
+        self.assertEqual(advisory.parse_aip_stations(text), advisory.AipCtaf("123.075", "ZZB_TWR"))
+
+    def test_a_number_frequency_is_read_too(self):
+        text = json.dumps({"data": [{"callsign": "zzb_twr", "frequency": 123.1, "ctaf": True}]})
+        self.assertEqual(advisory.parse_aip_stations(text), advisory.AipCtaf("123.100", "ZZB_TWR"))
+
+    def test_no_flagged_station_or_no_stations_is_no_ctaf(self):
+        self.assertEqual(advisory.parse_aip_stations(stations(("ZZB_TWR", "123.075", False))), advisory.NO_CTAF)
+        self.assertEqual(advisory.parse_aip_stations('{"data": []}'), advisory.NO_CTAF)
+        self.assertEqual(advisory.parse_aip_stations('{"data": null}'), advisory.NO_CTAF)
+        # Only true counts: a string "true" is not the API's flag.
+        self.assertEqual(advisory.parse_aip_stations(stations(("ZZB_TWR", "123.075", "true"))), advisory.NO_CTAF)
+
+    def test_two_flagged_stations_give_the_same_answer_in_any_order(self):
+        rows = [("ZZB_TWR", "123.075", True), ("ZZB_A_TWR", "124.225", True)]
+        want = advisory.AipCtaf("124.225", "ZZB_A_TWR")
+        self.assertEqual(advisory.parse_aip_stations(stations(*rows)), want)
+        self.assertEqual(advisory.parse_aip_stations(stations(*reversed(rows))), want)
+
+    def test_another_shape_is_an_error_not_no_ctaf(self):
+        for text in ('[]', '{"stations": []}', '{"data": {"x": 1}}', 'not json'):
+            with self.assertRaises(ValueError, msg=text):
+                advisory.parse_aip_stations(text)
+
+    def test_a_flagged_station_with_no_usable_frequency_is_an_error(self):
+        for freq in (None, "", "199.998", "x"):
+            with self.assertRaises(ValueError, msg=freq):
+                advisory.parse_aip_stations(stations(("ZZB_TWR", freq, True)))
 
     def test_airband_limits(self):
         self.assertEqual(advisory.normalise_mhz("118"), "118.000")
@@ -78,51 +107,77 @@ class LocalController(unittest.TestCase):
 
 
 class Advisory(unittest.TestCase):
-    CTAF = {"KZZB": "122.725", "YZZC": "126.625"}
+    CTAF = advisory.AipCtaf("123.075", "ZZB_TWR")
 
     def test_online(self):
         out = advisory.advisory("KZZB", "ZZB_TWR", True, self.CTAF)
         self.assertEqual((out["airport_atc"], out["airport_atc_callsign"]), ("online", "ZZB_TWR"))
         self.assertIsNone(out["advisory_frequency"])
-        self.assertEqual(out["real_world_ctaf"], "122.725")
+        self.assertEqual((out["ctaf_frequency"], out["ctaf_station"]), ("123.075", "ZZB_TWR"))
 
-    def test_offline_outside_a_ctaf_region_is_unicom_with_the_real_ctaf_as_information(self):
+    def test_offline_with_a_ctaf_is_the_ctaf(self):
         out = advisory.advisory("KZZB", None, True, self.CTAF)
         self.assertEqual(out, {"airport_atc": "offline", "airport_atc_callsign": None,
-                               "advisory_frequency": "122.800", "advisory_source": "vatsim_unicom",
-                               "real_world_ctaf": "122.725"})
+                               "advisory_frequency": "123.075", "advisory_source": "vatsim_ctaf",
+                               "ctaf_frequency": "123.075", "ctaf_station": "ZZB_TWR"})
 
-    def test_offline_in_a_ctaf_region_is_the_published_ctaf(self):
-        out = advisory.advisory("YZZC", None, True, self.CTAF)
-        self.assertEqual((out["advisory_frequency"], out["advisory_source"]), ("126.625", "published_ctaf"))
+    def test_offline_with_no_ctaf_listed_is_unicom(self):
+        out = advisory.advisory("KZZB", None, True, advisory.NO_CTAF)
+        self.assertEqual((out["advisory_frequency"], out["advisory_source"]), ("122.800", "vatsim_unicom"))
+        self.assertIsNone(out["ctaf_frequency"])
 
-    def test_a_ctaf_region_airport_missing_from_the_data_gets_no_guess(self):
-        out = advisory.advisory("YZZD", None, True, self.CTAF)
-        self.assertEqual((out["advisory_frequency"], out["advisory_source"]), (None, "published_ctaf_unknown"))
+    def test_offline_before_vatsim_answers_gets_no_guess(self):
+        out = advisory.advisory("KZZB", None, True, None)
+        self.assertEqual((out["airport_atc"], out["advisory_frequency"], out["advisory_source"]),
+                         ("offline", None, "unknown"))
 
     def test_without_the_area_check_nobody_found_proves_nothing(self):
         out = advisory.advisory("KZZB", None, False, self.CTAF)
         self.assertEqual(out["airport_atc"], "unknown")
         self.assertIsNone(out["advisory_frequency"])
 
+    def test_in_use_only_near_an_airport_with_no_atc_and_a_frequency(self):
+        self.assertEqual(advisory.advisory_in_use("offline", "123.075", 10.0), "on")
+        self.assertEqual(advisory.advisory_in_use("offline", "123.075", 10.1), "off")
+        self.assertEqual(advisory.advisory_in_use("offline", "123.075", None), "off")
+        self.assertEqual(advisory.advisory_in_use("offline", None, 1.0), "off")
+        self.assertEqual(advisory.advisory_in_use("online", "123.075", 1.0), "off")
+        self.assertEqual(advisory.advisory_in_use("unknown", "123.075", 1.0), "off")
+
 
 class Engine(unittest.TestCase):
     """The engine on the shared invented world: ZZAD lies inside the ZZAA square, ZZOF outside
-    every square."""
+    every square. VATSIM's AIP lists a CTAF for ZZOF and nothing for ZZNC."""
+
+    AIP = {"ZZOF": stations(("ZZOF_TWR", "123.075", True), ("ZZOF_GND", "121.625", False)),
+           "ZZAD": stations(("ZZAD_TWR", "124.225", True))}
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.ctaf_path = os.path.join(self.tmp.name, "ctaf.csv")
-        with open(self.ctaf_path, "w", encoding="utf-8") as fh:
-            fh.write("code,mhz\nZZOF,122.725\n")
         self.payload = a.feed(23.0, controllers=())
+        self.aip_calls = []
+        self.aip_fail = None
         self.app = make_engine(fetch=self._fetch, vatspy_boundaries_url=a.BOUNDARIES_URL,
-                               vatspy_dat_url=a.DAT_URL, metar_fallback=False,
-                               ctaf_table_path=self.ctaf_path)
+                               vatspy_dat_url=a.DAT_URL, metar_fallback=False, aip_lookup=True)
+        self.threads = []
+        # Loader threads are collected and run by run_threads(), as a real thread would run
+        # them after the publish that started them.
+        self.app._start_loader_thread = lambda target, name: self.threads.append((name, target)) or object()
 
     def _fetch(self, url, timeout, headers=None):
+        prefix = "https://my.vatsim.net/api/v2/aip/airports/"
+        if url.startswith(prefix):
+            icao = url[len(prefix):].split("/")[0]
+            self.aip_calls.append(icao)
+            if self.aip_fail:
+                raise self.aip_fail
+            if icao not in self.AIP:
+                raise engine_mod.FetchError("404, message='Not Found'", kind="ClientResponseError", status=404)
+            return self.AIP[icao]
         return a.serve(url, self.payload)
+
+    def run_threads(self):
+        while self.threads:
+            self.threads.pop(0)[1]()
 
     def load(self):
         self.app._load_geometry_worker()
@@ -136,11 +191,106 @@ class Engine(unittest.TestCase):
         out = self.attrs("ZZAD", [ctrl("ZZA_CTR", 6)])
         self.assertEqual((out["airport_atc"], out["airport_atc_callsign"]), ("online", "ZZA_CTR"))
 
-    def test_a_centre_elsewhere_does_not(self):
+    def test_a_centre_elsewhere_does_not_and_the_ctaf_arrives_after_the_lookup(self):
         self.load()
         out = self.attrs("ZZOF", [ctrl("ZZA_CTR", 6)])
-        self.assertEqual(out["airport_atc"], "offline")
-        self.assertEqual((out["advisory_frequency"], out["real_world_ctaf"]), ("122.800", "122.725"))
+        self.assertEqual((out["airport_atc"], out["advisory_frequency"], out["advisory_source"]),
+                         ("offline", None, "unknown"))
+        self.run_threads()
+        out = self.attrs("ZZOF", [ctrl("ZZA_CTR", 6)])
+        self.assertEqual((out["advisory_frequency"], out["advisory_source"], out["ctaf_station"]),
+                         ("123.075", "vatsim_ctaf", "ZZOF_TWR"))
+
+    def test_an_airport_the_aip_does_not_list_is_unicom(self):
+        self.load()
+        self.attrs("ZZNC")
+        self.run_threads()
+        self.assertEqual(self.app._aip_cache["ZZNC"][0], advisory.NO_CTAF)
+        self.assertEqual(self.app._compute_aip_status(engine_mod.time.monotonic()), "ok")
+
+    def test_one_lookup_per_airport_while_cached(self):
+        self.load()
+        for _ in range(3):
+            self.attrs("ZZOF")
+            self.run_threads()
+            # Past the retry wait too: a fresh answer alone must stop the next lookup.
+            self.app._aip_last_attempt["ZZOF"] -= engine_mod.AIP_RETRY_SECONDS
+        self.assertEqual(self.aip_calls, ["ZZOF"])
+        # Six hours later it is asked again.
+        icao_entry = self.app._aip_cache["ZZOF"]
+        self.app._aip_cache["ZZOF"] = (icao_entry[0], icao_entry[1] - engine_mod.AIP_CACHE_SECONDS)
+        self.app._aip_last_attempt["ZZOF"] -= engine_mod.AIP_CACHE_SECONDS
+        self.attrs("ZZOF")
+        self.run_threads()
+        self.assertEqual(self.aip_calls, ["ZZOF", "ZZOF"])
+
+    def test_a_lookup_in_flight_is_not_started_twice_unless_it_is_stuck(self):
+        self.load()
+        self.attrs("ZZOF")
+        # A slow answer, past the retry wait: still in flight, so not started again.
+        self.app._aip_last_attempt["ZZOF"] -= engine_mod.AIP_RETRY_SECONDS
+        self.attrs("ZZOF")
+        self.assertEqual(len(self.threads), 1)
+        self.app._aip_inflight["ZZOF"] -= engine_mod.AIP_INFLIGHT_STALE_SECONDS + 1
+        self.attrs("ZZOF")
+        self.assertEqual(len(self.threads), 2)
+
+    def test_a_failed_lookup_is_reported_retried_later_and_gives_no_frequency(self):
+        self.load()
+        self.aip_fail = engine_mod.FetchError("503, message='Service Unavailable'", kind="ClientResponseError", status=503)
+        self.attrs("ZZOF")
+        self.run_threads()
+        out = self.attrs("ZZOF")
+        self.assertEqual((out["advisory_frequency"], out["advisory_source"]), (None, "unknown"))
+        self.assertEqual(self.app._compute_aip_status(engine_mod.time.monotonic()), "error")
+        self.assertIn("ZZOF", self.app._last_aip_error)
+        self.assertEqual(self.threads, [])             # not again on the next publish
+        self.app._aip_last_attempt["ZZOF"] -= engine_mod.AIP_RETRY_SECONDS
+        self.aip_fail = None
+        self.attrs("ZZOF")
+        self.run_threads()
+        self.assertEqual(self.attrs("ZZOF")["advisory_frequency"], "123.075")
+        self.assertIsNone(self.app._last_aip_error)
+
+    def test_a_failed_refresh_keeps_the_last_answer(self):
+        self.load()
+        self.attrs("ZZOF")
+        self.run_threads()
+        entry = self.app._aip_cache["ZZOF"]
+        self.app._aip_cache["ZZOF"] = (entry[0], entry[1] - engine_mod.AIP_CACHE_SECONDS)
+        self.app._aip_last_attempt["ZZOF"] -= engine_mod.AIP_CACHE_SECONDS
+        self.aip_fail = engine_mod.FetchError("timeout", kind="ReadTimeout", is_timeout=True)
+        self.attrs("ZZOF")
+        self.run_threads()
+        self.assertEqual(self.attrs("ZZOF")["advisory_frequency"], "123.075")
+
+    def test_an_unreadable_answer_is_an_error_not_unicom(self):
+        self.load()
+        self.AIP = dict(self.AIP, ZZOF='{"unexpected": true}')
+        self.attrs("ZZOF")
+        self.run_threads()
+        self.assertEqual(self.attrs("ZZOF")["advisory_source"], "unknown")
+        self.assertIn("unreadable", self.app._last_aip_error)
+
+    def test_status_goes_idle_when_no_lookup_is_wanted(self):
+        self.assertEqual(self.app._compute_aip_status(0.0), "idle")
+        self.load()
+        self.attrs("ZZOF")
+        now = engine_mod.time.monotonic()
+        self.assertEqual(self.app._compute_aip_status(now), "pending")
+        self.assertEqual(self.app._compute_aip_status(now + engine_mod.AIP_IDLE_AFTER_SECONDS + 1), "idle")
+
+    def test_switched_off_there_is_no_lookup(self):
+        self.app.aip_lookup = False
+        self.load()
+        self.assertEqual(self.attrs("ZZOF")["advisory_source"], "unknown")
+        self.assertEqual(self.threads, [])
+        self.assertEqual(self.app._compute_aip_status(0.0), "disabled")
+
+    def test_a_bad_code_is_not_looked_up(self):
+        self.load()
+        self.attrs("ZZ/OF")
+        self.assertEqual(self.threads, [])
 
     def test_a_tower_is_seen_although_coverage_ignores_towers(self):
         self.load()
@@ -164,34 +314,47 @@ class Engine(unittest.TestCase):
         state, attrs = self.app.states["sensor.vatsim_destination"]
         self.assertEqual(state, "selected")
         self.assertEqual(attrs["airport_atc_callsign"], "ZZOF_TWR")
+        self.run_threads()
         self.payload["controllers"] = []
         self.app._run_poll_cycle_body()
         _, attrs = self.app.states["sensor.vatsim_destination"]
-        self.assertEqual((attrs["airport_atc"], attrs["advisory_frequency"]), ("offline", "122.800"))
+        self.assertEqual((attrs["airport_atc"], attrs["advisory_frequency"]), ("offline", "123.075"))
+
+    def test_a_lookup_result_republishes_the_card(self):
+        self.load()
+        self.app.get_state = lambda entity_id=None, **k: "ZZOF" if entity_id.startswith("input_text") else None
+        self.app._run_poll_cycle_body()
+        _, attrs = self.app.states["sensor.vatsim_destination"]
+        self.assertEqual(attrs["advisory_source"], "unknown")
+        self.run_threads()      # no poll in between: the result itself must publish
+        _, attrs = self.app.states["sensor.vatsim_destination"]
+        self.assertEqual(attrs["advisory_source"], "vatsim_ctaf")
 
     def test_the_keys_are_always_published(self):
         self.app._publish_destination_state("no_destination", {})
         _, attrs = self.app.states["sensor.vatsim_destination"]
         for key in ("airport_atc", "airport_atc_callsign", "advisory_frequency", "advisory_source",
-                    "real_world_ctaf"):
+                    "ctaf_frequency", "ctaf_station"):
             self.assertIn(key, attrs)
+        self.assertEqual(attrs["advisory_in_use"], "off")
+
+    def test_in_use_follows_the_distance_on_the_sensor(self):
+        self.app._publish_destination_state("in_range", {
+            "airport_atc": "offline", "advisory_frequency": "123.075", "distance_nm": 4.0})
+        self.assertEqual(self.app.states["sensor.vatsim_destination"][1]["advisory_in_use"], "on")
+        self.app._publish_destination_state("in_range", {
+            "airport_atc": "offline", "advisory_frequency": "123.075", "distance_nm": 40.0})
+        self.assertEqual(self.app.states["sensor.vatsim_destination"][1]["advisory_in_use"], "off")
 
     def test_health_reports_the_data(self):
         self.load()
-        self.app._publish_feed_health(load("core.engine").FeedHealth.HEALTHY, 0.0)
+        self.attrs("ZZOF")
+        self.run_threads()
+        self.app._publish_feed_health(engine_mod.FeedHealth.HEALTHY, 0.0)
         _, health = self.app.states["sensor.vatsim_feed_health"]
-        self.assertEqual((health["advisory_data_status"], health["ctaf_code_count"]), ("ready", 1))
+        self.assertEqual((health["advisory_data_status"], health["aip_status"]), ("ready", "ok"))
         self.assertIsNone(health["last_advisory_error"])
-
-    def test_an_unreadable_table_is_reported_and_unicom_still_works(self):
-        os.remove(self.ctaf_path)
-        self.load()
-        self.app._publish_feed_health(load("core.engine").FeedHealth.HEALTHY, 0.0)
-        _, health = self.app.states["sensor.vatsim_feed_health"]
-        self.assertEqual(health["advisory_data_status"], "error")
-        self.assertIn("CTAF table", health["last_advisory_error"])
-        out = self.attrs("ZZOF")
-        self.assertEqual((out["advisory_frequency"], out["real_world_ctaf"]), ("122.800", None))
+        self.assertNotIn("ctaf_code_count", health)
 
     def test_vatspy_without_airports_is_reported(self):
         original = a.DAT
@@ -202,16 +365,22 @@ class Engine(unittest.TestCase):
         self.assertIn("airports", self.app._last_advisory_error)
 
 
+class HostStatus(unittest.TestCase):
+    def test_fetch_error_carries_the_http_status(self):
+        self.assertEqual(engine_mod.FetchError("x", status=404).status, 404)
+        self.assertIsNone(engine_mod.FetchError("x").status)
+
+
 class Repair(unittest.TestCase):
     HEALTHY = {"last_success_ts": 1.0, "consecutive_failures": 0, "timestamp_status": "ok",
                "geometry_status": "ready", "navdata_status": "disabled", "metar_status": "idle"}
 
     def test_raised_after_the_hold_and_seen_fixed_when_ready(self):
         watch = problems.ProblemWatch(started=0.0)
-        broken = dict(self.HEALTHY, advisory_data_status="error", last_advisory_error="CTAF table: gone")
+        broken = dict(self.HEALTHY, advisory_data_status="error", last_advisory_error="airports: gone")
         self.assertNotIn("advisory_data_not_loaded", watch.evaluate(0.0, ("healthy", broken), False, 0.0))
         raised = watch.evaluate(301.0, ("healthy", broken), False, 301.0)
-        self.assertEqual(raised["advisory_data_not_loaded"], {"error": "CTAF table: gone"})
+        self.assertEqual(raised["advisory_data_not_loaded"], {"error": "airports: gone"})
         fixed = dict(self.HEALTHY, advisory_data_status="ready")
         self.assertNotIn("advisory_data_not_loaded", watch.evaluate(331.0, ("healthy", fixed), False, 331.0))
         self.assertIn("advisory_data_not_loaded", watch.healthy)
@@ -223,47 +392,24 @@ class Repair(unittest.TestCase):
             self.assertNotIn("advisory_data_not_loaded", watch.evaluate(t, ("healthy", loading), False, t))
         self.assertNotIn("advisory_data_not_loaded", watch.healthy)
 
+    def test_aip_failing_is_raised_after_15_minutes_and_seen_fixed_on_ok(self):
+        watch = problems.ProblemWatch(started=0.0)
+        broken = dict(self.HEALTHY, aip_status="error", last_aip_error="ZZOF: ReadTimeout: no answer")
+        self.assertNotIn("aip_lookup_failing", watch.evaluate(0.0, ("healthy", broken), False, 0.0))
+        self.assertNotIn("aip_lookup_failing", watch.evaluate(899.0, ("healthy", broken), False, 899.0))
+        raised = watch.evaluate(901.0, ("healthy", broken), False, 901.0)
+        self.assertEqual(raised["aip_lookup_failing"], {"error": "ZZOF: ReadTimeout: no answer"})
+        fixed = dict(self.HEALTHY, aip_status="ok")
+        self.assertNotIn("aip_lookup_failing", watch.evaluate(931.0, ("healthy", fixed), False, 931.0))
+        self.assertIn("aip_lookup_failing", watch.healthy)
 
-class BuildTool(unittest.TestCase):
-    AIRPORTS = [("ZZA1", "small_airport", "", ""), ("ZZA2", "small_airport", "", ""),
-                ("ZZA3", "small_airport", "", ""), ("ZZA4", "closed", "", ""),
-                ("ZZA5", "small_airport", "", ""), ("Z06", "small_airport", "", "KZ06"),
-                ("ZZA6", "small_airport", "", "")]
-    FREQUENCIES = [("ZZA1", "UNIC", "122.95"), ("ZZA1", "CTAF", "122.7"),      # CTAF wins
-                   ("ZZA2", "CTAF", "122.8"), ("ZZA2", "CTAF", "123.0"),       # two: left out
-                   ("ZZA3", "CTAF", "1122.8"),                                 # out of band: left out
-                   ("ZZA4", "CTAF", "122.9"),                                  # closed: left out
-                   ("ZZA5", "TWR", "118.3"),                                   # not a CTAF
-                   ("Z06", "UNIC", "123.05"),
-                   ("ZZA6", "CTAF", "122.9"), ("ZZA6", "CTAF", "1229")]       # one typo: all left out
-
-    def build(self):
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(lambda: [os.remove(os.path.join(tmp, f)) for f in os.listdir(tmp)] and os.rmdir(tmp))
-        with open(os.path.join(tmp, "airports.csv"), "w", newline="", encoding="utf-8") as fh:
-            w = csv.writer(fh)
-            w.writerow(["ident", "type", "icao_code", "gps_code"])
-            w.writerows(self.AIRPORTS)
-        with open(os.path.join(tmp, "airport-frequencies.csv"), "w", newline="", encoding="utf-8") as fh:
-            w = csv.writer(fh)
-            w.writerow(["airport_ident", "type", "frequency_mhz"])
-            w.writerows(self.FREQUENCIES)
-        out = os.path.join(tmp, "ctaf.csv")
-        subprocess.run([sys.executable, "-B", os.path.join(ROOT, "tools", "build_ctaf.py"), tmp, out],
-                       check=True, capture_output=True, text=True)
-        with open(out, encoding="utf-8") as fh:
-            return fh.read()
-
-    def test_choices(self):
-        text = self.build()
-        self.assertEqual(advisory.parse_ctaf_table(text),
-                         {"ZZA1": "122.700", "Z06": "123.050", "KZ06": "123.050"})
-        self.assertEqual(text, self.build())        # deterministic
-
-    def test_the_shipped_table_parses(self):
-        with open(os.path.join(PACKAGE_DIR, "data", "ctaf.csv"), encoding="utf-8") as fh:
-            table = advisory.parse_ctaf_table(fh.read())
-        self.assertGreater(len(table), 5000)
+    def test_aip_idle_or_pending_is_not_a_fault(self):
+        watch = problems.ProblemWatch(started=0.0)
+        for status in ("idle", "pending"):
+            quiet = dict(self.HEALTHY, aip_status=status)
+            for t in (0.0, 3600.0):
+                self.assertNotIn("aip_lookup_failing", watch.evaluate(t, ("healthy", quiet), False, t))
+        self.assertNotIn("aip_lookup_failing", watch.healthy)
 
 
 if __name__ == "__main__":

@@ -150,6 +150,25 @@ class HostWithEngine(unittest.TestCase):
         self.assertTrue(ctx.exception.is_timeout)
         self.assertEqual(ctx.exception.kind, "ReadTimeout")
 
+    def test_an_http_error_keeps_its_status(self):
+        class ResponseError(Exception):
+            """Stands in for aiohttp's ClientResponseError, which carries .status."""
+            def __init__(self, status):
+                super().__init__(f"{status}, message='x'")
+                self.status = status
+
+        for raised, want in ((ResponseError(404), 404), (OSError("unreachable"), None)):
+            async def failing(url, timeout, headers, exc=raised):
+                raise exc
+            tracker = host_mod.Tracker({"vatsim_cid": "1234567"}, self.lt.loop, failing, lambda e: None,
+                                       last_aircraft_file=os.path.join(self.tmp.name, "x.json"))
+            try:
+                with self.assertRaises(engine_mod.FetchError) as ctx:
+                    tracker.http_get("https://example.invalid/", timeout=1)
+            finally:
+                tracker.shutdown()
+            self.assertEqual(ctx.exception.status, want)
+
     def test_http_get_on_the_loop_is_refused(self):
         result = {}
 

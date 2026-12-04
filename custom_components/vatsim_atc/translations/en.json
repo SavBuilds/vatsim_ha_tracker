@@ -180,8 +180,12 @@
       "description": "The last push or spoken alert failed:\n\n{error}\n\nCheck the targets under the integration's Configure button > Alerts: a phone that was renamed, a speaker that is offline or a text-to-speech engine that was removed are the usual causes. Then press Test alert on the VATSIM Tracker device.\n\nThis clears by itself the next time an alert or a test is delivered."
     },
     "advisory_data_not_loaded": {
-      "title": "VATSIM airport frequency data did not load",
-      "description": "Part of the data behind the advisory frequency on the ATIS card could not be read.\n\nLast error: {error}\n\nIf the error names the CTAF table, the card still says whether the airport has ATC and gives 122.800 when it has none, but shows no real-world CTAF, and none for Australian airports: the table ships with the integration, so reinstall or update it from HACS and restart Home Assistant. If it names the airports in VATSpy.dat, tower and ground controllers are found by the ICAO code only, so a US tower such as JFK_TWR is missed; that list is read again with the boundaries every week. The exact error is under Settings > System > Logs, search for vatsim_atc."
+      "title": "VATSIM airport list did not load",
+      "description": "The airport list in VATSpy.dat could not be read, so the ATIS card's check for ATC at the airport finds tower and ground controllers by the ICAO code only. A US tower such as JFK_TWR is missed, and the card can say the airport has no ATC when it has.\n\nLast error: {error}\n\nThe list is read again with the boundaries every week, or when Home Assistant restarts. The exact error is under Settings > System > Logs, search for vatsim_atc."
+    },
+    "aip_lookup_failing": {
+      "title": "VATSIM CTAF lookups are failing",
+      "description": "The ATIS card asks VATSIM's airport data (my.vatsim.net) which frequency is the CTAF at the airport it shows. For at least 15 minutes those lookups have failed, so the card shows no advisory frequency for an airport it has not looked up before. Use your pilot client's .ctaf command meanwhile.\n\nLast error: {error}\n\nCheck Home Assistant's internet connection. The exact error is under Settings > System > Logs, search for vatsim_atc.\n\nThis clears by itself when a lookup works."
     }
   }
 }
