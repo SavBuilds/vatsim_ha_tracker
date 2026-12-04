@@ -93,12 +93,16 @@ def parse_aip_stations(text: str) -> AipCtaf:
     doc = json.loads(text)
     if not isinstance(doc, dict) or "data" not in doc:
         raise ValueError("not a VATSIM AIP stations answer")
-    stations = doc["data"] if doc["data"] is not None else []
+    # Every row is checked before "none flagged" is believed: a null list or a row that is not
+    # a station would otherwise read as no CTAF, and give 122.800 for six hours (R71).
+    stations = doc["data"]
     if not isinstance(stations, list):
         raise ValueError("VATSIM AIP stations is not a list")
     flagged: List[Tuple[str, str]] = []
     for station in stations:
-        if not isinstance(station, dict) or station.get("ctaf") is not True:
+        if not isinstance(station, dict) or not isinstance(station.get("ctaf"), bool):
+            raise ValueError("a VATSIM AIP station has no ctaf flag")
+        if not station["ctaf"]:
             continue
         callsign = str(station.get("callsign") or "").strip().upper()
         freq = normalise_mhz(station.get("frequency"))
@@ -173,10 +177,10 @@ def advisory(icao: str, atc_callsign: Optional[str], area_known: bool,
     return out
 
 
-def advisory_in_use(airport_atc: Optional[str], frequency: Optional[str],
-                    distance_nm: Optional[float]) -> str:
+def advisory_in_use(airport_atc: Optional[str], distance_nm: Optional[float]) -> str:
     """"on" when a pilot at distance_nm from the airport should be on its advisory frequency:
-    the airport has no ATC, the frequency is known and the pilot is within ADVISORY_RANGE_NM.
-    A string, because some hosts drop False."""
+    the airport has no ATC and the pilot is within ADVISORY_RANGE_NM. On with no frequency
+    means the frequency is not known yet: a reader must show that, not fall back to 122.800
+    (R72). A string, because some hosts drop False."""
     near = distance_nm is not None and distance_nm <= ADVISORY_RANGE_NM
-    return "on" if airport_atc == ATC_OFFLINE and frequency and near else "off"
+    return "on" if airport_atc == ATC_OFFLINE and near else "off"

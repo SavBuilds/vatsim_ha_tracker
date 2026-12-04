@@ -50,9 +50,17 @@ class Parsing(unittest.TestCase):
     def test_no_flagged_station_or_no_stations_is_no_ctaf(self):
         self.assertEqual(advisory.parse_aip_stations(stations(("ZZB_TWR", "123.075", False))), advisory.NO_CTAF)
         self.assertEqual(advisory.parse_aip_stations('{"data": []}'), advisory.NO_CTAF)
-        self.assertEqual(advisory.parse_aip_stations('{"data": null}'), advisory.NO_CTAF)
-        # Only true counts: a string "true" is not the API's flag.
-        self.assertEqual(advisory.parse_aip_stations(stations(("ZZB_TWR", "123.075", "true"))), advisory.NO_CTAF)
+
+    def test_a_row_that_is_not_a_station_is_an_error_not_no_ctaf(self):
+        # R71: each of these used to read as "no CTAF" and give 122.800.
+        for text in ('{"data": null}', '{"data": [null]}', '{"data": [{}]}', '{"data": ["ZZB_TWR"]}',
+                     stations(("ZZB_TWR", "123.075", "true")), stations(("ZZB_TWR", "123.075", None))):
+            with self.assertRaises(ValueError, msg=text):
+                advisory.parse_aip_stations(text)
+        # One bad row spoils the answer even when another row is fine.
+        text = json.dumps({"data": [{"callsign": "ZZB_GND", "frequency": "121.625", "ctaf": False}, None]})
+        with self.assertRaises(ValueError):
+            advisory.parse_aip_stations(text)
 
     def test_two_flagged_stations_give_the_same_answer_in_any_order(self):
         rows = [("ZZB_TWR", "123.075", True), ("ZZB_A_TWR", "124.225", True)]
@@ -136,13 +144,12 @@ class Advisory(unittest.TestCase):
         self.assertEqual(out["airport_atc"], "unknown")
         self.assertIsNone(out["advisory_frequency"])
 
-    def test_in_use_only_near_an_airport_with_no_atc_and_a_frequency(self):
-        self.assertEqual(advisory.advisory_in_use("offline", "123.075", 10.0), "on")
-        self.assertEqual(advisory.advisory_in_use("offline", "123.075", 10.1), "off")
-        self.assertEqual(advisory.advisory_in_use("offline", "123.075", None), "off")
-        self.assertEqual(advisory.advisory_in_use("offline", None, 1.0), "off")
-        self.assertEqual(advisory.advisory_in_use("online", "123.075", 1.0), "off")
-        self.assertEqual(advisory.advisory_in_use("unknown", "123.075", 1.0), "off")
+    def test_in_use_only_near_an_airport_with_no_atc(self):
+        self.assertEqual(advisory.advisory_in_use("offline", 10.0), "on")
+        self.assertEqual(advisory.advisory_in_use("offline", 10.1), "off")
+        self.assertEqual(advisory.advisory_in_use("offline", None), "off")
+        self.assertEqual(advisory.advisory_in_use("online", 1.0), "off")
+        self.assertEqual(advisory.advisory_in_use("unknown", 1.0), "off")
 
 
 class Engine(unittest.TestCase):
@@ -243,14 +250,14 @@ class Engine(unittest.TestCase):
         out = self.attrs("ZZOF")
         self.assertEqual((out["advisory_frequency"], out["advisory_source"]), (None, "unknown"))
         self.assertEqual(self.app._compute_aip_status(engine_mod.time.monotonic()), "error")
-        self.assertIn("ZZOF", self.app._last_aip_error)
+        self.assertIn("ZZOF", self.app._aip_current_result()[1])
         self.assertEqual(self.threads, [])             # not again on the next publish
         self.app._aip_last_attempt["ZZOF"] -= engine_mod.AIP_RETRY_SECONDS
         self.aip_fail = None
         self.attrs("ZZOF")
         self.run_threads()
         self.assertEqual(self.attrs("ZZOF")["advisory_frequency"], "123.075")
-        self.assertIsNone(self.app._last_aip_error)
+        self.assertIsNone(self.app._aip_current_result()[1])
 
     def test_a_failed_refresh_keeps_the_last_answer(self):
         self.load()
@@ -270,7 +277,59 @@ class Engine(unittest.TestCase):
         self.attrs("ZZOF")
         self.run_threads()
         self.assertEqual(self.attrs("ZZOF")["advisory_source"], "unknown")
-        self.assertIn("unreadable", self.app._last_aip_error)
+        self.assertIn("unreadable", self.app._aip_current_result()[1])
+
+    def test_a_null_row_through_the_engine_is_unknown_not_unicom(self):
+        self.load()
+        self.AIP = dict(self.AIP, ZZOF='{"data": [null]}')
+        self.attrs("ZZOF")
+        self.run_threads()
+        self.assertEqual(self.attrs("ZZOF")["advisory_source"], "unknown")
+        self.assertEqual(self.app._compute_aip_status(engine_mod.time.monotonic()), "error")
+
+    def test_health_follows_the_airport_shown_not_an_old_failure(self):
+        # R73: ZZOF answered, ZZBX failed; showing ZZOF again must read ok, with no error.
+        self.load()
+        self.attrs("ZZOF")
+        self.run_threads()
+        self.aip_fail = engine_mod.FetchError("503", kind="ClientResponseError", status=503)
+        self.attrs("ZZBX")
+        self.run_threads()
+        now = engine_mod.time.monotonic()
+        self.assertEqual(self.app._compute_aip_status(now), "error")
+        self.attrs("ZZOF")
+        self.assertEqual(self.app._compute_aip_status(now), "ok")
+        self.app._publish_feed_health(engine_mod.FeedHealth.HEALTHY, 0.0)
+        _, health = self.app.states["sensor.vatsim_feed_health"]
+        self.assertEqual((health["aip_status"], health.get("last_aip_error")), ("ok", None))
+
+    def test_old_airports_are_forgotten(self):
+        # R74: answers older than the cache time go, and never more than AIP_MAX_AIRPORTS remain.
+        self.load()
+        self.AIP = {f"ZZ{i:02d}": stations(("X_TWR", "123.075", True)) for i in range(12)}
+        for i in range(12):
+            self.attrs(f"ZZ{i:02d}")
+            self.run_threads()
+        self.assertEqual(len(self.app._aip_cache), 12)
+        old = engine_mod.AIP_CACHE_SECONDS + 1
+        for i in range(6):
+            code = f"ZZ{i:02d}"
+            self.app._aip_cache[code] = (self.app._aip_cache[code][0], self.app._aip_cache[code][1] - old)
+            self.app._aip_last_attempt[code] -= old
+        # A new answer prunes on its own; no separate call needed.
+        self.AIP["ZZ12"] = stations(("X_TWR", "123.075", True))
+        self.attrs("ZZ12")
+        self.run_threads()
+        self.assertEqual(sorted(self.app._aip_cache), [f"ZZ{i:02d}" for i in range(6, 13)])
+        self.assertEqual(sorted(self.app._aip_last_attempt), sorted(self.app._aip_cache))
+        self.assertEqual(sorted(self.app._aip_results), sorted(self.app._aip_cache))
+        original = engine_mod.AIP_MAX_AIRPORTS
+        engine_mod.AIP_MAX_AIRPORTS = 3
+        self.addCleanup(setattr, engine_mod, "AIP_MAX_AIRPORTS", original)
+        self.attrs("ZZ06")      # the oldest left, shown again from the cache
+        self.app._prune_aip(engine_mod.time.monotonic())
+        self.assertEqual(len(self.app._aip_cache), 3)
+        self.assertIn("ZZ06", self.app._aip_cache)     # the airport shown now is kept
 
     def test_status_goes_idle_when_no_lookup_is_wanted(self):
         self.assertEqual(self.app._compute_aip_status(0.0), "idle")
@@ -337,6 +396,13 @@ class Engine(unittest.TestCase):
                     "ctaf_frequency", "ctaf_station"):
             self.assertIn(key, attrs)
         self.assertEqual(attrs["advisory_in_use"], "off")
+
+    def test_in_use_near_an_airport_whose_frequency_is_not_known_yet(self):
+        # R72: on with no frequency, so the dashboard can say "not known" instead of 122.800.
+        self.app._publish_destination_state("in_range", {
+            "airport_atc": "offline", "advisory_frequency": None, "advisory_source": "unknown", "distance_nm": 4.0})
+        attrs = self.app.states["sensor.vatsim_destination"][1]
+        self.assertEqual((attrs["advisory_in_use"], attrs["advisory_frequency"]), ("on", None))
 
     def test_in_use_follows_the_distance_on_the_sensor(self):
         self.app._publish_destination_state("in_range", {

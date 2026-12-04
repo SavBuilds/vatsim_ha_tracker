@@ -228,6 +228,9 @@ AIP_INFLIGHT_STALE_SECONDS = 120
 # aip_status reads idle once no lookup has been wanted for this long, so one old failure
 # cannot hold "error" (and its repair) after the flight.
 AIP_IDLE_AFTER_SECONDS = 1800
+# At most this many airports are remembered. Typing codes into the ATIS airport box adds one
+# each; past answers older than AIP_CACHE_SECONDS are dropped first (R74).
+AIP_MAX_AIRPORTS = 200
 # Leaves range only this far beyond it, so a holding pattern at the edge does not flap the card.
 DESTINATION_RANGE_HYSTERESIS_NM = 5.0
 # No ATIS online for the airport the card shows, so show its METAR.
@@ -797,9 +800,11 @@ class VatsimAtcEngine:
         self._aip_inflight: Dict[str, float] = {}
         self._aip_last_attempt: Dict[str, float] = {}
         self._aip_wanted_mono: Optional[float] = None
-        self._aip_status: Optional[str] = None
-        self._last_aip_error: Optional[str] = None
-        self._last_aip_error_ts: Optional[float] = None     # wall clock, for display only
+        # The airport last asked about: health reports its lookups only, so an old airport's
+        # failure cannot hold an error (and the repair) while the one shown is fine (R73).
+        self._aip_wanted_icao: Optional[str] = None
+        # ICAO -> (ok or error, error text, error time on the wall clock for display).
+        self._aip_results: Dict[str, Tuple[str, Optional[str], Optional[float]]] = {}
         # Touched only on the host loop; fetch threads hand results back via run_in.
         self._metar_cache: Dict[str, Dict[str, Any]] = {}
         # (point, departure, arrival) from the last connected poll, for republishing.
@@ -1973,8 +1978,8 @@ class VatsimAtcEngine:
             "last_advisory_error": self._last_advisory_error,
             # VATSIM AIP lookups for the CTAF. Watched by the aip_lookup_failing repair.
             "aip_status": self._compute_aip_status(time.monotonic()),
-            "last_aip_error": self._last_aip_error,
-            "last_aip_error_ts": self._last_aip_error_ts,
+            "last_aip_error": self._aip_current_result()[1],
+            "last_aip_error_ts": self._aip_current_result()[2],
             # Entities HA has not accepted after repeated republishes. A zero count
             # and an empty string are dropped in publication; readers use | int(0).
             "publish_unverified_count": len(self._publish_failing()),
@@ -3304,6 +3309,7 @@ class VatsimAtcEngine:
             return None
         now = time.monotonic()
         self._aip_wanted_mono = now
+        self._aip_wanted_icao = icao
         cached = self._aip_cache.get(icao)
         started = self._aip_inflight.get(icao)
         stuck = started is not None and now - started > AIP_INFLIGHT_STALE_SECONDS
@@ -3343,19 +3349,39 @@ class VatsimAtcEngine:
         r: Dict[str, Any] = kwargs["result"]
         icao = r["icao"]
         self._aip_inflight.pop(icao, None)
+        now = time.monotonic()
         if r.get("ctaf") is not None:
-            self._aip_cache[icao] = (r["ctaf"], time.monotonic())
-            self._aip_status = "ok"
-            self._last_aip_error = None
-            self._last_aip_error_ts = None
+            self._aip_cache[icao] = (r["ctaf"], now)
+            self._aip_results[icao] = ("ok", None, None)
         else:
             # Fail-soft: the card shows no frequency for the airport (or the last answer, if
             # there was one). Watched by the aip_lookup_failing repair through aip_status.
-            self._aip_status = "error"
-            self._last_aip_error = f"{icao}: {r.get('error')}"
-            self._last_aip_error_ts = time.time()
+            self._aip_results[icao] = ("error", f"{icao}: {r.get('error')}", time.time())
             self.log(f"VATSIM AIP lookup failed for {icao}: {r.get('error')}", level="WARNING")
+        self._prune_aip(now)
         self._republish_destination()
+
+    def _prune_aip(self, now: float) -> None:
+        """Forget airports not asked about for AIP_CACHE_SECONDS, then the oldest beyond
+        AIP_MAX_AIRPORTS. The airport shown now and lookups in flight are kept."""
+        def last_used(icao: str) -> float:
+            cached = self._aip_cache.get(icao)
+            return max(cached[1] if cached else 0.0, self._aip_last_attempt.get(icao, 0.0))
+        keep = {self._aip_wanted_icao} | set(self._aip_inflight)
+        known = set(self._aip_cache) | set(self._aip_last_attempt) | set(self._aip_results)
+        candidates = sorted((last_used(i), i) for i in known - keep)
+        stale = {i for used, i in candidates if now - used > AIP_CACHE_SECONDS}
+        excess = len(known) - len(stale) - AIP_MAX_AIRPORTS
+        if excess > 0:
+            stale |= {i for _, i in [c for c in candidates if c[1] not in stale][:excess]}
+        for icao in stale:
+            self._aip_cache.pop(icao, None)
+            self._aip_last_attempt.pop(icao, None)
+            self._aip_results.pop(icao, None)
+
+    def _aip_current_result(self) -> Tuple[Optional[str], Optional[str], Optional[float]]:
+        """(status, error, error time) of the airport last asked about; Nones before any answer."""
+        return self._aip_results.get(self._aip_wanted_icao or "", (None, None, None))
 
     def _compute_aip_status(self, now_mono: float) -> str:
         """disabled, idle (no lookup wanted recently), pending (wanted, no answer yet), ok, error."""
@@ -3363,7 +3389,7 @@ class VatsimAtcEngine:
             return "disabled"
         if self._aip_wanted_mono is None or now_mono - self._aip_wanted_mono > AIP_IDLE_AFTER_SECONDS:
             return "idle"
-        return self._aip_status or "pending"
+        return self._aip_current_result()[0] or "pending"
 
     # ---- METAR fallback ---------------------------------------------
 
@@ -3635,8 +3661,7 @@ class VatsimAtcEngine:
         full.update(attrs)
         # Whether the pilot should be on this airport's advisory frequency now (core/advisory.py).
         # Derived here, after distance_nm is set, so every publish path agrees.
-        full["advisory_in_use"] = advisory_rules.advisory_in_use(
-            full.get("airport_atc"), full.get("advisory_frequency"), full.get("distance_nm"))
+        full["advisory_in_use"] = advisory_rules.advisory_in_use(full.get("airport_atc"), full.get("distance_nm"))
         # An alert on an ATIS letter change should test this, not only pilot_connected.
         # A failed presence-off write leaves that entity on while this one is accepted; a flag in
         # the same write as the letter cannot disagree with it. A string, because some hosts

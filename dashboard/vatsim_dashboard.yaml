@@ -143,12 +143,18 @@ views:
               : esc(a.controller_callsign || 'Controller online');
           } else {
             // Within 10 nm of an airport with no ATC: its advisory frequency (CTAF, or 122.800
-            // where VATSIM lists none). Elsewhere: UNICOM 122.800.
+            // where VATSIM lists none), or "not known" while the lookup is pending or failing,
+            // never a guessed 122.800. Elsewhere: UNICOM 122.800.
             const d = states['sensor.vatsim_tracker_destination'];
             const da = d ? d.attributes : {};
-            if (da.advisory_in_use === 'on' && da.advisory_source === 'vatsim_ctaf') {
-              f = esc(da.advisory_frequency); c = 'var(--blue-grey-color, #607d8b)'; s = `CTAF ${esc(da.airport || '')}, no ATC`;
-            } else { f = '122.800'; c = 'var(--blue-grey-color, #607d8b)'; s = 'UNICOM, no ATC covers you'; }
+            const ap = esc(da.airport || '');
+            c = 'var(--blue-grey-color, #607d8b)';
+            if (da.advisory_in_use === 'on' && da.advisory_frequency) {
+              f = esc(da.advisory_frequency);
+              s = da.advisory_source === 'vatsim_ctaf' ? `CTAF ${ap}, no ATC` : `UNICOM, no ATC at ${ap}`;
+            } else if (da.advisory_in_use === 'on') {
+              f = '---.---'; s = `CTAF ${ap} not known yet, use .ctaf`;
+            } else { f = '122.800'; s = 'UNICOM, no ATC covers you'; }
           }
           return `<div class="lbl">ACTIVE COMM</div><div class="big" style="color: ${c}">${f}</div><div class="sub">${s}</div>`;
           ]]]
@@ -399,7 +405,9 @@ views:
           else {
             const d = states['sensor.vatsim_tracker_destination'];
             const da = d ? d.attributes : {};
-            if (da.advisory_in_use === 'on' && da.advisory_source === 'vatsim_ctaf') { t = 'CTAF'; f = esc(da.advisory_frequency); }
+            if (da.advisory_in_use === 'on' && da.advisory_frequency) {
+              t = da.advisory_source === 'vatsim_ctaf' ? 'CTAF' : 'UNICOM'; f = esc(da.advisory_frequency);
+            } else if (da.advisory_in_use === 'on') { t = 'CTAF ?'; f = '---.---'; }
             else { t = 'UNICOM'; f = '122.800'; }
             c = 'var(--blue-grey-color, #607d8b)';
           }

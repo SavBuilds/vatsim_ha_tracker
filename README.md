@@ -6,7 +6,7 @@ It is a custom integration: one install, one setup dialog that asks for your VAT
 
 Needs Home Assistant 2026.10 or later.
 
-**Status: beta (2.0.0b21).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
+**Status: beta (2.0.0b22).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
 
 ---
 
@@ -35,7 +35,7 @@ Needs Home Assistant 2026.10 or later.
 **Airport ATIS**
 - On the ground at your filed departure: the departure ATIS. Airborne and within 100 nm of your arrival: the arrival ATIS. Or type any airport into the ATIS airport box to pin it, connected or not.
 - When the airport has no ATIS online, its METAR, with the flight category.
-- When the airport has no ATC online, the frequency to use: the CTAF VATSIM lists for it, the same one your pilot client's `.ctaf` command gives, or UNICOM 122.800 (Code of Conduct B5) where VATSIM lists none. It comes from VATSIM's own airport data (the AIP at my.vatsim.net), looked up once per airport and kept for six hours. Until the first answer arrives, or while lookups fail, the card says the CTAF is not known rather than guessing. Within 10 nm of that airport with nobody covering you, the dashboard's active frequency shows the CTAF instead of 122.800. "No ATC" means no delivery, ground or tower for the airport, and no approach or centre whose area covers it; an approach controller is found by area only when a SimAware file is set, otherwise only when its callsign names the airport.
+- When the airport has no ATC online, the frequency to use: the CTAF VATSIM lists for it, the same one your pilot client's `.ctaf` command gives, or UNICOM 122.800 (Code of Conduct B5) where VATSIM lists none. It comes from VATSIM's own airport data (the AIP at my.vatsim.net), looked up once per airport and kept for six hours. Until the first answer arrives, or while lookups fail, the card says the CTAF is not known rather than guessing. Within 10 nm of that airport with nobody covering you, the dashboard's active frequency shows the CTAF instead of 122.800, or says it is not known yet. "No ATC" means no delivery, ground or tower for the airport, and no approach or centre whose area covers it; an approach controller is found by area only when a SimAware file is set, otherwise only when its callsign names the airport.
 
 **Health**
 - One diagnostic sensor reports feed age, the state of boundaries, navigation data and NAT tracks, the navigation data cycle and its expiry, and the last errors. Everything fails soft and says so there.
