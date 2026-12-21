@@ -451,6 +451,7 @@ def install():
     _module("homeassistant.helpers.storage", Store=Store)
 
     select_modes = enum.Enum("SelectSelectorMode", {"LIST": "list", "DROPDOWN": "dropdown"})
+    number_modes = enum.Enum("NumberSelectorMode", {"BOX": "box", "SLIDER": "slider"})
 
     # Selector configs are TypedDicts in Home Assistant: a wrong key is refused there, and here.
     # A select's mode is checked against the enum, as its schema does (helpers/selector.py).
@@ -461,6 +462,8 @@ def install():
             if "mode" in config and name == "select":
                 mode = config["mode"]
                 assert mode in select_modes or mode in [m.value for m in select_modes], f"no select mode {mode!r}"
+            if "mode" in config and name == "number":
+                assert config["mode"] in number_modes, f"no number mode {config['mode']!r}"
             return {"selector": name, **config}
         return make
 
@@ -471,6 +474,10 @@ def install():
                                        "translation_key", "sort", "read_only"),
             SelectOptionDict=lambda *, value, label: {"value": value, "label": label},
             SelectSelectorMode=select_modes,
+            # Keys as NumberSelectorConfig in helpers/selector.py, 2026.12.0.
+            NumberSelectorConfig=typed("number", "min", "max", "step", "unit_of_measurement", "mode",
+                                       "translation_key", "read_only"),
+            NumberSelectorMode=number_modes, NumberSelector=lambda config=None: config,
             EntitySelector=lambda config=None: config, SelectSelector=lambda config=None: config,
             BooleanSelector=lambda config=None: {"selector": "boolean"})
     _module("homeassistant.helpers.entity_registry",

@@ -88,7 +88,7 @@ class HostWithEngine(unittest.TestCase):
         self.assertEqual((state, attrs["controller_callsign"]), ("on", "ZZA_CTR"))
         self.assertEqual(self.state("sensor.vatsim_next_sector")[1]["eta_text"], "7 min")
         self.assertEqual(self.state("binary_sensor.vatsim_pilot_connected")[0], "on")
-        self.assertEqual(len(self.tracker.published), 9)
+        self.assertEqual(len(self.tracker.published), 10)    # top of descent added in 2.0.0b23
 
     def test_engine_never_runs_on_the_loop_and_notifications_always_do(self):
         loop_thread = self.lt.thread.name

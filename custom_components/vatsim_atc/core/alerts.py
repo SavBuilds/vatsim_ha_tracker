@@ -1,8 +1,8 @@
-"""Decides when the three flight alerts are due, and what they say.
+"""Decides when the four flight alerts are due, and what they say.
 
 No Home Assistant imports. alerts.py runs these rules on what the engine publishes and does
 the sending. Every rule here used to be a YAML automation in the alerts package, and behaves
-the same way.
+the same way, except top of descent, which is new in 2.0.0b23.
 
 A state is the pair the engine publishes: (state, attributes). None means not published yet.
 """
@@ -16,12 +16,14 @@ COVERAGE = "binary_sensor.vatsim_atc_coverage"
 NEXT_SECTOR = "sensor.vatsim_next_sector"
 DESTINATION = "sensor.vatsim_destination"
 PILOT_CONNECTED = "binary_sensor.vatsim_pilot_connected"
-SOURCES = (COVERAGE, NEXT_SECTOR, DESTINATION)
+DESCENT = "sensor.vatsim_top_of_descent"
+SOURCES = (COVERAGE, NEXT_SECTOR, DESTINATION, DESCENT)
 
 CONTROLLER_ONLINE = "controller_online"
 NEXT_CONTROLLER = "next_controller"
 ATIS_CHANGE = "atis_change"
-KINDS = (CONTROLLER_ONLINE, NEXT_CONTROLLER, ATIS_CHANGE)
+TOP_OF_DESCENT = "top_of_descent"
+KINDS = (CONTROLLER_ONLINE, NEXT_CONTROLLER, ATIS_CHANGE, TOP_OF_DESCENT)
 
 # A controller who logs on and straight off again is not announced.
 CONTROLLER_ONLINE_CONFIRM_SECONDS = 20
@@ -183,6 +185,41 @@ def atis_board(state: State) -> Optional[Tuple[Any, Any]]:
     return value, attrs.get("airport")
 
 
+# core/descent.py's states that the alert is for, as plain strings: no import of the engine side.
+_DESCENT_DUE = ("approaching", "descend_now")
+
+
+def descent_key(state: State) -> Optional[Tuple[Any, Any]]:
+    """(arrival, cruise level) of a top of descent state that is due, else None. The alert is
+    said once per key: approaching then descend_now at the same level is one alert, a step
+    climb or a diversion is a new one."""
+    value, attrs = _parts(state)
+    if value not in _DESCENT_DUE or not attrs.get("arrival"):
+        return None
+    return attrs.get("arrival"), attrs.get("cruise_level_ft")
+
+
+def descent_finished(state: State) -> bool:
+    """No flight any more (on the ground, no arrival, disconnected)."""
+    return state is not None and _parts(state)[0] == "inactive"
+
+
+def descent_message(state: State) -> Optional[Message]:
+    if descent_key(state) is None:
+        return None
+    value, attrs = _parts(state)
+    arrival = attrs.get("arrival")
+    if value == "descend_now":
+        return "VATSIM Top of Descent", f"At top of descent for {arrival}. Request descent."
+    minutes, miles = attrs.get("minutes_to_tod"), attrs.get("distance_to_tod_nm")
+    if minutes is None or miles is None:
+        return "VATSIM Top of Descent", f"Top of descent for {arrival} is close."
+    unit = "minute" if minutes == 1 else "minutes"
+    return ("VATSIM Top of Descent",
+            f"Top of descent for {arrival} in about {minutes} {unit}, {miles} nm.",
+            f"Top of descent for {arrival} in about {minutes} {unit}, {miles} miles.")
+
+
 FEED_HEALTH = "sensor.vatsim_feed_health"
 _APPROACH_PENDING = ("configured_but_unloaded", "configured_but_empty")
 
@@ -201,6 +238,10 @@ def still_due(kind: str, published: Mapping[str, State]) -> bool:
     """Checked again when an alert's turn to be sent comes, which can be after an earlier
     announcement has played. As in the package's queued ATIS automation, an ATIS change is not
     announced once the flight or the destination's session has ended."""
+    if kind == TOP_OF_DESCENT:
+        # Still connected and still due: a descent begun while another alert played is past it.
+        pilot, _ = _parts(published.get(PILOT_CONNECTED))
+        return pilot == "on" and descent_key(published.get(DESCENT)) is not None
     if kind != ATIS_CHANGE:
         return True
     pilot, _ = _parts(published.get(PILOT_CONNECTED))

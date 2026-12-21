@@ -295,17 +295,17 @@ class Controls(Base):
         switches = await self.add("switch")
         self.assertEqual([s._attr_unique_id for s in switches], [
             "entry1_alert_controller_online", "entry1_alert_next_controller", "entry1_alert_atis_change",
-            f"entry1_speaker_{DESK}", f"entry1_speaker_{DEN}"])
-        self.assertEqual([getattr(s, "_attr_translation_placeholders", None) for s in switches[3:]],
+            "entry1_alert_top_of_descent", f"entry1_speaker_{DESK}", f"entry1_speaker_{DEN}"])
+        self.assertEqual([getattr(s, "_attr_translation_placeholders", None) for s in switches[4:]],
                          [{"name": "Desk speaker"}, {"name": "example den"}])
         self.assertTrue(all(s.is_on for s in switches))                       # on until switched off
         await switches[1].async_turn_off()
-        await switches[3].async_turn_off()
+        await switches[4].async_turn_off()
         self.assertEqual((self.alerts.enabled[rules.NEXT_CONTROLLER], self.alerts.speakers[DESK]), (False, False))
-        await switches[3].async_turn_on()
+        await switches[4].async_turn_on()
         self.assertTrue(self.alerts.speakers[DESK])
-        switches[4].last_state = ha_stubs.State("switch.x", "off")
-        await switches[4].async_added_to_hass()
+        switches[5].last_state = ha_stubs.State("switch.x", "off")
+        await switches[5].async_added_to_hass()
         self.assertFalse(self.alerts.speakers[DEN])
 
     async def test_the_switch_of_a_speaker_no_longer_chosen_is_removed(self):
@@ -352,7 +352,8 @@ class OptionsForms(Base):
         self.assertEqual(saved, {**OPTIONS, "lookahead_minutes": 9.0, "metar_fallback": False})   # folder cleared
         saved = (await self.flow().async_step_alerts({"notify_targets": [PHONE], "push_repairs": False}))["data"]
         self.assertEqual(saved, {"lookahead_minutes": 12.0, "navdata_path": self.tmp.name,
-                                 "notify_targets": [PHONE], "speakers": [], "push_repairs": False})
+                                 "notify_targets": [PHONE], "speakers": [], "push_repairs": False,
+                                 "tod_lead_minutes": 5.0})
 
     async def test_a_folder_home_assistant_cannot_see_is_refused(self):
         result = await self.flow().async_step_sources({"navdata_path": os.path.join(self.tmp.name, "absent")})
@@ -617,7 +618,9 @@ class PackageImport(Base):
             action(self.hass)
         self.assertEqual((self.alerts.mode, select._attr_current_option), ("speaker_only", "speaker_only"))
         self.assertEqual(self.alerts.enabled, {rules.CONTROLLER_ONLINE: False, rules.NEXT_CONTROLLER: True,
-                                              rules.ATIS_CHANGE: False})
+                                              rules.ATIS_CHANGE: False,
+                                              # New in 2.0.0b23: the package had no such helper.
+                                              rules.TOP_OF_DESCENT: True})
         self.assertTrue(all(self.alerts.speakers.values()))                  # speakers are not imported
         self.assertEqual([s.__dict__.get("writes", 0) for s in switches[:3]], [1, 1, 1])
 

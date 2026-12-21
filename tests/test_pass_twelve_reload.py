@@ -65,9 +65,9 @@ class Reload(unittest.IsolatedAsyncioTestCase):
         alerts_mod = sys.modules["custom_components.vatsim_atc.alerts"]
         self.assertTrue(await until(lambda: len(self.announced("Next likely controller: Bravo Center (ZZB_CTR).")) == 1))
         await self.unload()
-        stamp, previous, confirm = self.hass.data[alerts_mod.BASELINES]["entry1"]
+        stamp, previous, confirm, descent = self.hass.data[alerts_mod.BASELINES]["entry1"]
         self.hass.data[alerts_mod.BASELINES]["entry1"] = (
-            stamp - alerts_mod.BASELINE_MAX_AGE_SECONDS - 1, previous, confirm)
+            stamp - alerts_mod.BASELINE_MAX_AGE_SECONDS - 1, previous, confirm, descent)
         self.assertTrue(await integration.async_setup_entry(self.hass, self.entry))
         # Too old to say what you heard: the next controller is announced again.
         self.assertTrue(await until(lambda: len(self.announced("Next likely controller: Bravo Center (ZZB_CTR).")) == 2))

@@ -556,11 +556,16 @@ views:
         name: Lookahead Alerts
       - entity: switch.vatsim_tracker_alert_atis_change
         name: ATIS Change Alerts
+      - entity: switch.vatsim_tracker_alert_top_of_descent
+        name: Top of Descent Alerts
+      - entity: sensor.vatsim_tracker_top_of_descent
+        name: Top of Descent
+        secondary_info: last-changed
       - entity: button.vatsim_tracker_test_alert
         name: Send a test alert
     - type: markdown
       text_only: true
-      content: '**Alert mode** chooses where announcements go: Push is a notification, Speaker is speech on the speakers switched on under Speaker Targets. **ATC Online** announces a controller coming online over your position. **Lookahead** announces the next controller ahead on your track. **ATIS Change** announces a new ATIS letter at the airport on the ATIS card. Problems with the feed or the tracker are raised as repairs and pushed whatever the mode. Where pushes go, and which speakers exist, is set under the integration''s Configure button.'
+      content: '**Alert mode** chooses where announcements go: Push is a notification, Speaker is speech on the speakers switched on under Speaker Targets. **ATC Online** announces a controller coming online over your position. **Lookahead** announces the next controller ahead on your track. **ATIS Change** announces a new ATIS letter at the airport on the ATIS card. **Top of Descent** warns a few minutes before the estimated top of descent to your filed arrival (the time is set under Configure). Problems with the feed or the tracker are raised as repairs and pushed whatever the mode. Where pushes go, and which speakers exist, is set under the integration''s Configure button.'
       grid_options:
         columns: full
   - type: grid

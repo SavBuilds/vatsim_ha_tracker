@@ -1,7 +1,7 @@
 """Constants for the VATSIM ATC Tracker integration. No Home Assistant imports."""
 
 DOMAIN = "vatsim_atc"
-VERSION = "2.0.0b22"
+VERSION = "2.0.0b23"
 PROJECT_URL = "https://github.com/SavBuilds/vatsim_ha_tracker"
 USER_AGENT = f"vatsim_ha_tracker/{VERSION} (+{PROJECT_URL})"
 
@@ -10,6 +10,7 @@ CONF_NAVDATA_PATH = "navdata_path"
 CONF_SIMAWARE_PATH = "simaware_boundaries_path"
 CONF_LOOKAHEAD_MINUTES = "lookahead_minutes"
 CONF_METAR_FALLBACK = "metar_fallback"
+CONF_TOD_LEAD_MINUTES = "tod_lead_minutes"
 
 # Option keys are the engine's own config keys, so options pass straight through.
 OPTION_KEYS = (CONF_NAVDATA_PATH, CONF_SIMAWARE_PATH, CONF_LOOKAHEAD_MINUTES, CONF_METAR_FALLBACK)
@@ -20,7 +21,10 @@ CONF_SPEAKERS = "speakers"
 CONF_TTS_ENTITY = "tts_entity"
 CONF_MUTE_GATE = "mute_gate_entity"
 CONF_PUSH_REPAIRS = "push_repairs"
-ALERT_OPTION_KEYS = (CONF_NOTIFY_TARGETS, CONF_SPEAKERS, CONF_TTS_ENTITY, CONF_MUTE_GATE, CONF_PUSH_REPAIRS)
+ALERT_OPTION_KEYS = (CONF_NOTIFY_TARGETS, CONF_SPEAKERS, CONF_TTS_ENTITY, CONF_MUTE_GATE, CONF_PUSH_REPAIRS,
+                     CONF_TOD_LEAD_MINUTES)
+# Alert options the engine also reads: set on the Alerts form, passed to the engine like OPTION_KEYS.
+ENGINE_ALERT_KEYS = (CONF_TOD_LEAD_MINUTES,)
 # A push target is a notify action ("service:<action name>") or a notify entity
 # ("entity:<entity id>"). The prefix says which, because the two share one namespace.
 SERVICE_TARGET_PREFIX = "service:"
@@ -52,6 +56,7 @@ STABLE_ATTRIBUTES = {
     "binary_sensor.vatsim_atc_coverage": ("controller_callsign",),
     "sensor.vatsim_next_sector": ("controller_callsign",),
     "sensor.vatsim_destination": ("atis_code", "advisory_frequency"),
+    "sensor.vatsim_top_of_descent": ("minutes_to_tod",),
 }
 
 
@@ -64,7 +69,7 @@ def engine_args(data: dict, options: dict) -> dict:
     """Config entry data and options as the engine's args dict. Blank options are left out so
     the engine applies its own defaults."""
     args = {CONF_CID: str(data[CONF_CID]).strip()}
-    for key in OPTION_KEYS:
+    for key in OPTION_KEYS + ENGINE_ALERT_KEYS:
         value = options.get(key)
         if value is None or (isinstance(value, str) and not value.strip()):
             continue

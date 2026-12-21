@@ -1,4 +1,4 @@
-"""Sensors: feed health, next sector, destination, and the three map layers."""
+"""Sensors: feed health, next sector, destination, top of descent, and the three map layers."""
 from __future__ import annotations
 
 from typing import Any
@@ -11,6 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .core.engine import (
     DESTINATION_ENTITY_ID, FLIGHT_ROUTE_ENTITY_ID, ONLINE_ATC_BOUNDARIES_ENTITY_ID, SESSION_TRACK_ENTITY_ID,
+    TOP_OF_DESCENT_ENTITY_ID,
 )
 from .entity import VatsimEntity
 
@@ -19,6 +20,7 @@ SENSORS = (
     ("sensor.vatsim_feed_health", "feed_health", True),
     ("sensor.vatsim_next_sector", "next_sector", False),
     (DESTINATION_ENTITY_ID, "destination", False),
+    (TOP_OF_DESCENT_ENTITY_ID, "top_of_descent", False),
     (ONLINE_ATC_BOUNDARIES_ENTITY_ID, "online_atc_boundaries", False),
     (FLIGHT_ROUTE_ENTITY_ID, "flight_route", False),
     (SESSION_TRACK_ENTITY_ID, "session_track", False),

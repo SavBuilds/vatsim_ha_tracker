@@ -107,6 +107,12 @@ class AlertManager:
         self._carried_destination: Optional[Any] = None
         self._carry_until = 0.0
         self._carried_states: Dict[str, Any] = {}                       # as published before the reload
+        # (arrival, cruise level) of the last top of descent alert that became due. Carried over
+        # a reload whatever the age limit on the rest: the new tracker starts from "not level"
+        # and would otherwise give the same alert again once it sees the level.
+        self._descent_said: Optional[Tuple[Any, Any]] = None
+        if carried is not None and len(carried) > 3:
+            self._descent_said = carried[3]
         if not hass.is_running:
             self._baseline: Dict[str, Any] = {}
         elif carried is not None and time.monotonic() - carried[0] <= BASELINE_MAX_AGE_SECONDS:
@@ -190,7 +196,7 @@ class AlertManager:
 
     # ---- what the engine published -----------------------------------------------------------
 
-    def _carry_forward(self) -> Tuple[float, Dict[str, Any], Optional[Tuple[str, float]]]:
+    def _carry_forward(self) -> Tuple[float, Dict[str, Any], Optional[Tuple[str, float]], Any]:
         """What the next sender needs: what was acted on and the wait still running. Whatever
         was carried into this sender and not yet used is handed on as it came, not replaced by
         the warm-up states that hid it (R67)."""
@@ -205,7 +211,7 @@ class AlertManager:
                 previous[rules.DESTINATION] = self._carried_destination
             if confirm is None:
                 confirm = self._carried_confirm
-        return time.monotonic(), previous, confirm
+        return time.monotonic(), previous, confirm, self._descent_said
 
     @callback
     def _on_publish(self, source: str) -> None:
@@ -265,6 +271,17 @@ class AlertManager:
                 # judged on its own, against the state before it (R69).
             pilot = published.get(rules.PILOT_CONNECTED, (None, {}))[0]
             self._send(rules.ATIS_CHANGE, rules.atis_change_message(old, new, pilot == "on"))
+        elif source == rules.DESCENT:
+            if rules.descent_finished(new):
+                self._descent_said = None       # flight over: the same trip tomorrow is a new alert
+                return
+            key = rules.descent_key(new)
+            if key is None or key == self._descent_said:
+                return
+            # Marked said even with the switch off, as the other alerts are: turning it on
+            # later does not bring back a countdown already past.
+            self._descent_said = key
+            self._send(rules.TOP_OF_DESCENT, rules.descent_message(new))
 
     @callback
     def _start_confirm(self, callsign: str, delay: float) -> None:

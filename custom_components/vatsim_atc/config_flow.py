@@ -15,8 +15,9 @@ from homeassistant.helpers import selector
 from .const import (
     ALERT_OPTION_KEYS, CONF_CID, CONF_LOOKAHEAD_MINUTES, CONF_METAR_FALLBACK, CONF_MUTE_GATE,
     CONF_NAVDATA_PATH, CONF_NOTIFY_TARGETS, CONF_PUSH_REPAIRS, CONF_SIMAWARE_PATH, CONF_SPEAKERS,
-    CONF_TTS_ENTITY, DEFAULT_NOTIFY_TARGETS, DOMAIN, ENTITY_TARGET_PREFIX, OPTION_KEYS, SERVICE_TARGET_PREFIX,
+    CONF_TOD_LEAD_MINUTES, CONF_TTS_ENTITY, DEFAULT_NOTIFY_TARGETS, DOMAIN, ENTITY_TARGET_PREFIX, OPTION_KEYS, SERVICE_TARGET_PREFIX,
 )
+from .core.descent import DEFAULT_LEAD_MINUTES as DEFAULT_TOD_LEAD_MINUTES, LEAD_MINUTES_RANGE
 from .core.engine import DEFAULT_LOOKAHEAD_MINUTES
 
 CID_RE = re.compile(r"\d{5,8}")
@@ -110,6 +111,7 @@ class VatsimAtcOptionsFlow(OptionsFlow):
                 CONF_NOTIFY_TARGETS: list(user_input.get(CONF_NOTIFY_TARGETS) or []),
                 CONF_SPEAKERS: list(user_input.get(CONF_SPEAKERS) or []),
                 CONF_PUSH_REPAIRS: bool(user_input.get(CONF_PUSH_REPAIRS, True)),
+                CONF_TOD_LEAD_MINUTES: float(user_input.get(CONF_TOD_LEAD_MINUTES, DEFAULT_TOD_LEAD_MINUTES)),
             }
             for key in (CONF_TTS_ENTITY, CONF_MUTE_GATE):
                 if user_input.get(key):
@@ -133,5 +135,10 @@ class VatsimAtcOptionsFlow(OptionsFlow):
                 entity(filter={"domain": ["binary_sensor", "input_boolean", "switch"]}),
             vol.Optional(CONF_PUSH_REPAIRS, default=bool(current.get(CONF_PUSH_REPAIRS, True))):
                 selector.BooleanSelector(),
+            vol.Optional(CONF_TOD_LEAD_MINUTES,
+                         default=float(current.get(CONF_TOD_LEAD_MINUTES, DEFAULT_TOD_LEAD_MINUTES))):
+                selector.NumberSelector(selector.NumberSelectorConfig(
+                    min=LEAD_MINUTES_RANGE[0], max=LEAD_MINUTES_RANGE[1], step=1, unit_of_measurement="min",
+                    mode=selector.NumberSelectorMode.BOX)),
         })
         return self.async_show_form(step_id="alerts", data_schema=schema, errors=errors)

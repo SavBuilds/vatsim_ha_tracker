@@ -6,7 +6,7 @@ It is a custom integration: one install, one setup dialog that asks for your VAT
 
 Needs Home Assistant 2026.10 or later.
 
-**Status: beta (2.0.0b22).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
+**Status: beta (2.0.0b23).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
 
 ---
 
@@ -42,7 +42,10 @@ Needs Home Assistant 2026.10 or later.
 - Problems you should know about are raised as **Repairs** (Settings > System > Repairs) with no setup: the feed cannot be reached or has gone stale, the tracker has stopped, sector boundaries, approach boundaries or navigation data did not load, navigation data has expired, METAR lookups keep failing, an alert could not be delivered, VATSIM's airport list did not load, CTAF lookups keep failing. Each one says what to check and clears itself when the problem is gone.
 
 **Alerts**
-- Pushed and spoken, with no YAML: a controller came online covering you, the next controller ahead changed, the ATIS letter changed. See "Alerts" below.
+- Pushed and spoken, with no YAML: a controller came online covering you, the next controller ahead changed, the ATIS letter changed, your top of descent is near. See "Alerts" below.
+
+**Top of descent**
+- An estimate of where to start down to your filed arrival, and a warning a few minutes before it (5 by default). Neither VATSIM nor the simulator publishes a top of descent, so it is worked out from the feed with the 3 to 1 rule. See "Top of descent" below.
 
 ---
 
@@ -101,6 +104,7 @@ All belong to the device **VATSIM Tracker**. The ids below are the defaults.
 | `binary_sensor.vatsim_tracker_atc_coverage` | on while a controller covers you | `controller_callsign`, `controller_name` (for example Miami Center), `frequency`, `polygon_id`, `boundary_geojson` |
 | `sensor.vatsim_tracker_next_sector` | result of the lookahead | `result_kind`, `next_controller_callsign`, `next_controller_name`, `next_frequency`, `eta_text`, `eta_minutes`, `eta_distance_nm`, `next_boundary_geojson` |
 | `sensor.vatsim_tracker_destination` | which airport the ATIS card shows | `atis_online`, `atis_code`, `atis_frequency`, `range_nm`, `session`, the METAR fields, and `airport_atc` (`online`, `offline`, `unknown`), `airport_atc_callsign`, `advisory_frequency`, `advisory_source` (`vatsim_ctaf`, `vatsim_unicom`, `unknown`), `ctaf_frequency` and `ctaf_station` (what VATSIM lists, whatever the ATC state), `advisory_in_use` (`on` within 10 nm of the airport when it has no ATC) |
+| `sensor.vatsim_tracker_top_of_descent` | `inactive`, `not_level`, `no_distance`, `cruise`, `approaching`, `descend_now`, `descending` | `arrival`, `cruise_level_ft`, `distance_to_tod_nm`, `minutes_to_tod`, `descent_distance_nm`, `remaining_nm`, `distance_basis` (`route` or `direct`), `wind_factor`, `lead_minutes`, `field_elevation_ft`, `field_elevation_assumed` |
 | `sensor.vatsim_tracker_flight_route` | state of the route line | `departure`, `arrival`, `resolved_waypoint_count`, `unresolved_token_count`, `route_geojson` |
 | `sensor.vatsim_tracker_session_track` | state of the track | `point_count`, `track_geojson` |
 | `sensor.vatsim_tracker_online_atc_boundaries` | number of controllers drawn | `all_boundaries_geojson` |
@@ -133,10 +137,11 @@ The dashboard in this release does not yet draw the METAR on the ATIS card; the 
 
 Alerts are part of the integration. There is nothing to copy and no YAML to edit.
 
-- **What is announced:** a controller came online covering you (after 20 seconds, so one who logs straight off again is not announced), the next controller ahead on your track changed, the ATIS letter at the airport on the ATIS card changed. Controllers are named the way you would hear them where the data allows: speech says "Miami Center", and pushes show "Miami Center (MIA_06_CTR)". The names come from the VAT-Spy and SimAware data the integration already reads; where a country gives no word for its centres, "Center" is used, and without a name the callsign alone is used. Announcements are sent one at a time: one that arrives while another is being sent waits, and is checked again (its switch, the mode, and for an ATIS change whether you are still connected) before it goes. At most one of each kind waits, and a newer one replaces it, so after a delay you hear the latest next controller, not every one in between. "Sent" means Home Assistant's calls have returned: a text-to-speech call returns once the speaker has been told to play, so a speaker can still cut off one announcement with the next. A push or speech call that has not answered in a minute is given up and reported as a repair, so one stuck speaker does not hold up the rest. Giving up only ends the wait: a call Home Assistant has already handed on (to a speaker, or to a notify service that works in the background) can still play or arrive after that, over the next announcement.
+- **What is announced:** a controller came online covering you (after 20 seconds, so one who logs straight off again is not announced), the next controller ahead on your track changed, the ATIS letter at the airport on the ATIS card changed, your top of descent is within the warning time (or you are already past it when the cruise level is first seen). Controllers are named the way you would hear them where the data allows: speech says "Miami Center", and pushes show "Miami Center (MIA_06_CTR)". The names come from the VAT-Spy and SimAware data the integration already reads; where a country gives no word for its centres, "Center" is used, and without a name the callsign alone is used. Announcements are sent one at a time: one that arrives while another is being sent waits, and is checked again (its switch, the mode, and for an ATIS change whether you are still connected) before it goes. At most one of each kind waits, and a newer one replaces it, so after a delay you hear the latest next controller, not every one in between. "Sent" means Home Assistant's calls have returned: a text-to-speech call returns once the speaker has been told to play, so a speaker can still cut off one announcement with the next. A push or speech call that has not answered in a minute is given up and reported as a repair, so one stuck speaker does not hold up the rest. Giving up only ends the wait: a call Home Assistant has already handed on (to a speaker, or to a notify service that works in the background) can still play or arrive after that, over the next announcement.
 - **Out of the box** alerts are pushed as a notice in the Home Assistant sidebar.
 - **To send them to your phone or to speakers:** Settings > Devices & services > VATSIM ATC Tracker > Configure > Alerts. Choose where pushes go, which speakers, the text-to-speech engine, and optionally an entity that holds speech while it is on (pushes still go, and say speech was held).
-- **Day to day,** on the VATSIM Tracker device: **Alert mode** (Disabled, Push and speakers, Push only, Speakers only), a switch for each of the three alerts, a switch for each speaker you chose, and **Test alert**, which sends a push and speech through everything you set, without a flight.
+- **Day to day,** on the VATSIM Tracker device: **Alert mode** (Disabled, Push and speakers, Push only, Speakers only), a switch for each of the four alerts, a switch for each speaker you chose, and **Test alert**, which sends a push and speech through everything you set, without a flight.
+- **Top of descent warning time** is set under Configure > Alerts, 1 to 15 minutes.
 - **Problems are pushed too,** once when a repair is raised and whatever the alert mode, so switching alerts off never hides a fault. It counts as pushed as soon as one target has taken it, even if sending to the rest is cut short: with repair pushes off, or a push no target took, it is pushed the next time it is raised. A repair still raised after a reload or restart is not pushed again. It is pushed again when it comes back after the integration has seen it fixed (data that loaded, a download that worked, or for a failed alert delivery a push that reached every target and, if you chose speakers, speech that reached every speaker, all without a failure), whether or not the repair was showing in between; one never seen either way is forgotten after six hours. Turn repair pushes off under Configure > Alerts if something else already tells you about repairs.
 
 **Upgrading from 2.0.0b10 or earlier with the alerts package installed:**
@@ -145,6 +150,22 @@ Alerts are part of the integration. There is nothing to copy and no YAML to edit
 2. Under Configure > Alerts, choose your push targets, speakers, text-to-speech engine and hold entity. Speaker choices cannot be copied: the package named its speaker switches by room, the integration names them by media player. Each speaker you choose gets a switch that starts on; switch off the ones you had off.
 3. Delete `packages/vatsim.yaml` and `packages/vatsim_user.yaml` from your configuration folder and restart. Until then every alert arrives twice.
 4. A dashboard made from an earlier dashboard file still points at the package's helpers (`input_select.vatsim_alert_mode`, the `input_boolean.vatsim_*` switches), which are gone now. Replace its contents with this release's file as in **Dashboard** above, or point its cards at the new controls on the VATSIM Tracker device. Check any automation, script or button that called `script.vatsim_announce` or `script.vatsim_cycle_alert_mode` as well: those scripts went with the package.
+
+---
+
+## Top of descent
+
+Neither the VATSIM feed nor the simulator gives a top of descent, so the integration estimates one from what the feed does give: your altitude, groundspeed, filed true airspeed and filed arrival.
+
+- **Distance needed to descend:** 3 nm per 1,000 ft to lose, times a wind factor, plus 10 nm to slow down below 10,000 ft. From FL350 to a sea-level field in still air that is 3 x 35 + 10 = 115 nm.
+- **Wind factor:** groundspeed over filed true airspeed, held between 0.7 and 1.4. The feed has no wind data; winds usually weaken lower down, so this overstates the effect by a few miles.
+- **Distance to go:** along your filed route while you are within 30 nm of it, when navigation data is set and the route resolves to the arrival airport. Otherwise straight line to the airport, which is never longer than the route, so the warning comes early rather than late.
+- **Field elevation** is not known yet and is taken as 0 ft, which also errs early: 3 nm per 1,000 ft of elevation.
+- **Cruise level** is where your altitude holds steady (within 300 ft over three feed updates, about 45 s) at or above 10,000 ft, not the filed altitude, so a level you were given instead of the one you filed is what counts.
+- **One warning per cruise level and arrival.** A step climb of 2,000 ft or more, or a new arrival, gives a new one. A level-off in the descent does not. Below 10,000 ft no cruise level is taken, so short low flights get no warning.
+- After a restart of Home Assistant in flight, the warning can be given once more; a reload of the integration does not repeat it.
+
+This is a cross-check for when you are away from the panel, not a replacement for your aircraft's own descent planning.
 
 ---
 

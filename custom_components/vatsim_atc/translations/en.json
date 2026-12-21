@@ -44,14 +44,16 @@
           "speakers": "Speakers",
           "tts_entity": "Text-to-speech engine",
           "mute_gate_entity": "Hold speech while this is on",
-          "push_repairs": "Also push when a repair is raised"
+          "push_repairs": "Also push when a repair is raised",
+          "tod_lead_minutes": "Top of descent warning (minutes before)"
         },
         "data_description": {
           "notify_targets": "Notify actions and notify entities found on this system. The sidebar notice and the phone app actions (their names contain mobile_app) replace an earlier notice about the same problem; the others get a new one each time.",
           "speakers": "Each one gets a switch on the device, so you can choose rooms without coming back here.",
           "tts_entity": "Needed if any speaker is chosen.",
           "mute_gate_entity": "Optional. Speech plays only while this entity reads off. Pushes still go, and say that speech was held.",
-          "push_repairs": "Sent whatever the alert mode is, so switching alerts off never hides a fault."
+          "push_repairs": "Sent whatever the alert mode is, so switching alerts off never hides a fault.",
+          "tod_lead_minutes": "1 to 15. Estimated with the 3 to 1 rule from your cruise level, groundspeed and filed airspeed, assuming a field elevation of 0 ft, so it errs early."
         }
       }
     },
@@ -108,6 +110,18 @@
       },
       "session_track": {
         "name": "Session track"
+      },
+      "top_of_descent": {
+        "name": "Top of descent",
+        "state": {
+          "inactive": "No flight",
+          "not_level": "Not level yet",
+          "no_distance": "Arrival position unknown",
+          "cruise": "Cruise",
+          "approaching": "Approaching",
+          "descend_now": "Descend now",
+          "descending": "Descending"
+        }
       }
     },
     "switch": {
@@ -122,6 +136,9 @@
       },
       "speaker": {
         "name": "Announce on {name}"
+      },
+      "alert_top_of_descent": {
+        "name": "Alert: top of descent"
       }
     },
     "text": {

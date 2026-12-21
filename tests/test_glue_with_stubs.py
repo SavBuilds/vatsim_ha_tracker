@@ -135,7 +135,7 @@ class Glue(unittest.IsolatedAsyncioTestCase):
 
     async def test_entities_show_what_the_engine_publishes(self):
         e = self.by_key
-        self.assertEqual(len(self.hass.entities), 15)   # 10 that show the engine, 5 for the alerts
+        self.assertEqual(len(self.hass.entities), 17)   # 11 that show the engine, 6 for the alerts
         self.assertFalse(e["next_sector"].available)   # nothing published yet
         self.assertTrue(await until(lambda: e["next_sector"].extra_state_attributes.get("next_controller_callsign")))
         self.assertEqual(e["feed_health"].native_value, "healthy")
