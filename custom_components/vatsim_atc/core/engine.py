@@ -1532,6 +1532,7 @@ class VatsimAtcEngine:
         # Tracks usually land after navdata on start (network fetch vs local
         # parse); when they do not, _apply_navdata_snapshot triggers a rebuild.
         self._last_route_key = None
+        self._route_progress = None
 
     def _compute_metar_status(self, now: float) -> str:
         """disabled, idle (no METAR wanted recently), pending (wanted, no result yet), ok,
@@ -1569,6 +1570,7 @@ class VatsimAtcEngine:
             f"load_issues={snapshot.load_issue_count})"
         )
         self._last_route_key = None
+        self._route_progress = None
         # The NAT graph only links named entry/exit fixes found in navdata at
         # the moment it was built. Both loaders start together, and on a slow
         # host the network fetch can finish first, leaving every track without
@@ -1822,7 +1824,7 @@ class VatsimAtcEngine:
         self._publish_destination(point, groundspeed_kt, pilot, payload)
         # Before the geometry check: it needs no boundaries. Uses the route of the poll
         # before, as the route is resolved further down; one poll late on a refile.
-        self._publish_top_of_descent(point, altitude_ft, groundspeed_kt, pilot)
+        self._publish_top_of_descent(point, altitude_ft, groundspeed_kt, heading_deg, pilot)
 
         # Checked after presence and telemetry, which need no polygons: a
         # failed geometry load must not also hide the pilot, or the
@@ -2392,7 +2394,9 @@ class VatsimAtcEngine:
         self._destination_in_range = False
         self._reset_airborne_evidence()
         self._descent.reset()
-        self._publish_descent_state(descent_rules.INACTIVE, {"lead_minutes": self._descent.lead_minutes})
+        # Disconnected: the flight is over, so the alert may be given again on the next one.
+        self._publish_descent_state(descent_rules.INACTIVE, descent_rules.blank_attributes(
+            self._descent.lead_minutes, flight_ended=True))
         # No destination publish here. The poll body publishes it once the
         # state is ABSENT and pilot_connected is off, so a letter change at disconnect cannot
         # pass the connected gate on vatsim_destination_atis_changed.
@@ -3222,7 +3226,7 @@ class VatsimAtcEngine:
 
         if arrival_coord is not None and len(points) > 1:
             # Only a route that ends at the airport measures the distance to it.
-            self._route_progress = descent_rules.RouteProgress(points)
+            self._route_progress = descent_rules.RouteProgress(points, arrival=arrival.upper())
         self._publish_route_state(
             RouteResolutionStatus.OK, departure, arrival, route_str,
             resolved_count, unresolved_count, departure_coord is not None, arrival_coord is not None,
@@ -3709,30 +3713,41 @@ class VatsimAtcEngine:
         airport = geometry.ctr_raw.airports.get(icao) if geometry is not None else None
         return (airport.lat, airport.lon) if airport is not None else None
 
-    def _distance_to_arrival(self, arrival: str, point: Point) -> Tuple[Optional[float], Optional[str]]:
-        """(nm, basis): along the filed route while the aircraft follows it, else straight
-        line, which is never longer, so an error makes the alert early, not late."""
+    def _distance_to_arrival(self, arrival: str, point: Point,
+                             heading_deg: Optional[float]) -> Tuple[Optional[float], Optional[str]]:
+        """(nm, basis): along the filed route while the aircraft is near it and heading along
+        it (R85), else straight line, which is never longer than the true path. The route is
+        used only if it was built for this arrival: on a refile it is rebuilt after this runs
+        (R77)."""
         progress = self._route_progress
-        if progress is not None:
-            along = progress.remaining(point.y, point.x)
-            if along is not None and along[1] <= descent_rules.OFF_ROUTE_NM:
+        if progress is not None and progress.arrival == arrival:
+            along = progress.remaining(point.y, point.x, heading_deg)
+            if along is not None and along[1] <= descent_rules.OFF_ROUTE_NM and along[2]:
                 return along[0], "route"
         coord = self._arrival_coord(arrival, point)
         if coord is None:
             return None, None
         return geo.distance_nm(point.y, point.x, coord[0], coord[1]), "direct"
 
-    def _publish_top_of_descent(self, point: Point, altitude_ft: float, groundspeed_kt: float, pilot: dict) -> None:
+    def _publish_top_of_descent(self, point: Point, altitude_ft: float, groundspeed_kt: float,
+                                heading_deg: float, pilot: dict) -> None:
         """sensor.vatsim_top_of_descent (core/descent.py). Fail-soft like the destination: an
         error logs a WARNING and keeps the previous state; it must not stop coverage."""
         try:
             flight_plan = pilot.get("flight_plan") or {}
             arrival = str(flight_plan.get("arrival") or "").strip().upper()
-            remaining, basis = (self._distance_to_arrival(arrival, point)
-                                if arrival and self._airborne_latched else (None, None))
+            # The takeoff latch, or a speed no aircraft taxis at: first seen in cruise, the latch
+            # may never set without navdata for the departure (R76).
+            airborne = self._airborne_latched or groundspeed_kt >= descent_rules.AIRBORNE_GROUNDSPEED_KT
+            remaining, basis = (self._distance_to_arrival(arrival, point, heading_deg)
+                                if arrival and airborne else (None, None))
+            # Without last_updated, the record itself: an unchanged record is the same update,
+            # where the clock would have made every poll look new (R84).
+            sample_id = pilot.get("last_updated") or (
+                pilot.get("latitude"), pilot.get("longitude"), pilot.get("altitude"), pilot.get("groundspeed"))
             state, attrs = self._descent.update(descent_rules.Sample(
-                airborne=self._airborne_latched, arrival=arrival or None, altitude_ft=altitude_ft,
-                groundspeed_kt=groundspeed_kt, sample_id=pilot.get("last_updated") or time.time(),
+                airborne=airborne, arrival=arrival or None, altitude_ft=altitude_ft,
+                groundspeed_kt=groundspeed_kt, sample_id=sample_id,
                 remaining_nm=remaining, distance_basis=basis,
                 filed_tas_kt=descent_rules.parse_tas(flight_plan.get("cruise_tas"))))
             if state == descent_rules.NO_DISTANCE and self._descent_no_position_logged != arrival:

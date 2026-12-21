@@ -200,8 +200,12 @@ def descent_key(state: State) -> Optional[Tuple[Any, Any]]:
 
 
 def descent_finished(state: State) -> bool:
-    """No flight any more (on the ground, no arrival, disconnected)."""
-    return state is not None and _parts(state)[0] == "inactive"
+    """The flight is over (on the ground, or disconnected). Not an inactive state that only
+    means airborne is not known yet, as on the first polls after a reload (review pass 16, R75)."""
+    if state is None:
+        return False
+    value, attrs = _parts(state)
+    return value == "inactive" and attrs.get("flight_ended") is True
 
 
 def descent_message(state: State) -> Optional[Message]:

@@ -77,8 +77,24 @@ class Arming(unittest.TestCase):
     def test_the_same_feed_update_seen_twice_is_not_a_second_sample(self):
         self.watch.update(sample(35000, sid="a"))
         self.watch.update(sample(35000, sid="a"))
-        self.assertEqual(self.watch.update(sample(35000, sid="b"))[0], descent.NOT_LEVEL)
-        self.assertEqual(self.watch.update(sample(35000, sid="c"))[0], descent.CRUISE)
+        self.watch.update(sample(35000, sid="b"))
+        self.assertEqual(self.watch.update(sample(35000, sid="c"))[0], descent.NOT_LEVEL)
+        self.assertEqual(self.watch.update(sample(35000, sid="d"))[0], descent.CRUISE)
+
+    def test_an_update_seen_earlier_in_the_window_is_not_new(self):  # pass 16, R84
+        for sid in ("a", "b", "a", "b", "c"):
+            state, _ = self.watch.update(sample(35000, sid=sid))
+        self.assertEqual(state, descent.NOT_LEVEL)                         # three updates, not five
+        self.assertEqual(self.watch.update(sample(35000, sid="d"))[0], descent.CRUISE)
+
+    def test_a_steady_500_ft_per_minute_climb_is_not_level(self):  # pass 16, R80
+        # One feed update every 15 s: 125 ft apart.
+        for alt in (20000, 20125, 20250, 20375, 20500):
+            state, _ = self.watch.update(sample(alt, remaining=60))
+            self.assertEqual(state, descent.NOT_LEVEL, alt)
+        for alt in (30000, 30075, 30150, 30225):                           # 300 ft/min
+            state, _ = self.watch.update(sample(alt, remaining=60))
+        self.assertEqual(state, descent.NOT_LEVEL)
 
     def test_a_level_below_ten_thousand_is_not_a_cruise(self):
         self.assertEqual(level_at(self.watch, 8000)[0], descent.NOT_LEVEL)
@@ -136,8 +152,28 @@ class Arming(unittest.TestCase):
 
     def test_landing_and_a_new_flight_reset_everything(self):
         level_at(self.watch, 35000, remaining=150)
-        self.watch.update(sample(500, airborne=False))
+        for _ in range(descent.ON_GROUND_SAMPLES):
+            state, attrs = self.watch.update(sample(500, gs=10, airborne=False))
+        self.assertEqual((state, attrs["flight_ended"]), (descent.INACTIVE, True))
         self.assertEqual(self.watch.update(sample(35000))[0], descent.NOT_LEVEL)
+
+    def test_landing_at_the_arrival_ends_the_flight(self):  # pass 16, R79
+        level_at(self.watch, 35000, remaining=150)                        # approaching
+        states = [self.watch.update(sample(100, remaining=1, gs=5)) for _ in range(descent.ON_GROUND_SAMPLES)]
+        self.assertEqual(states[-2][0], descent.DESCENDING)               # two slow updates are not a landing
+        self.assertEqual((states[-1][0], states[-1][1]["flight_ended"]), (descent.INACTIVE, True))
+        self.assertIsNone(self.watch._cruise_ft)
+
+    def test_not_yet_known_airborne_is_not_the_end_of_the_flight(self):  # pass 16, R75
+        level_at(self.watch, 35000, remaining=150)
+        state, attrs = self.watch.update(sample(35000, remaining=148, airborne=False))
+        self.assertEqual((state, attrs["flight_ended"]), (descent.INACTIVE, False))
+        self.assertEqual(self.watch.update(sample(35000, remaining=146))[0], descent.APPROACHING)
+
+    def test_every_publish_names_every_attribute(self):  # pass 16, R81
+        for state, attrs in (self.watch.update(sample(35000, airborne=False)), level_at(self.watch, 35000),
+                             self.watch.update(sample(30000, gs=5)), level_at(self.watch, 35000, remaining=None)):
+            self.assertEqual(set(attrs), set(descent.ATTRIBUTE_KEYS), state)
 
     def test_tailwind_brings_the_top_of_descent_earlier(self):
         # 540 kt over 450 filed: factor 1.2, 136 nm to descend; lead 45 nm at 540 kt.
@@ -150,18 +186,49 @@ class Route(unittest.TestCase):
 
     def test_distance_left_along_the_route(self):
         progress = descent.RouteProgress(self.POINTS)
-        left, off = progress.remaining(0.0, 0.5)
+        left, off, aligned = progress.remaining(0.0, 0.5, 90.0)
         self.assertAlmostEqual(left, 90.0, delta=0.5)
         self.assertAlmostEqual(off, 0.0, delta=0.01)
-        left, off = progress.remaining(0.25, 1.5)
+        self.assertTrue(aligned)
+        left, off, _ = progress.remaining(0.25, 1.5)
         self.assertAlmostEqual(left, 30.0, delta=0.5)
         self.assertAlmostEqual(off, 15.0, delta=0.5)
+
+    def test_an_out_and_back_route_counts_down_on_the_way_back(self):  # pass 16, R82
+        progress = descent.RouteProgress([(0.0, 0.0), (0.0, 3.0), (0.0, 0.0)])
+        for lon in (0.5, 1.5, 2.5, 3.0):
+            progress.remaining(0.0, lon, 90.0)                             # out
+        lefts = [progress.remaining(0.0, lon, 270.0)[0] for lon in (2.0, 1.0, 0.1)]
+        for got, want in zip(lefts, (120.0, 60.0, 6.0)):
+            self.assertAlmostEqual(got, want, delta=1.0)
+        outbound = descent.RouteProgress([(0.0, 0.0), (0.0, 3.0), (0.0, 0.0)])
+        self.assertAlmostEqual(outbound.remaining(0.0, 1.0, 90.0)[0], 300.0, delta=1.0)
+
+    def test_heading_away_from_the_leg_is_not_following_it(self):  # pass 16, R85
+        # The field lies about 20 degrees off north; the first leg runs east.
+        progress = descent.RouteProgress([(0.0, 0.0), (0.0, 4.0), (3.0, 3.0)])
+        toward_field = descent._bearing(0.2, 2.0, 3.0, 3.0)
+        self.assertFalse(progress.remaining(0.2, 2.0, toward_field)[2])
+        self.assertTrue(progress.remaining(0.2, 2.0, 90.0)[2])
+
+    def test_a_leg_across_the_date_line_is_measured_where_it_is(self):  # pass 16, R83
+        off, t = descent.nearest_on_leg(0.0, 0.0, (0.0, 179.0), (0.0, -179.0))
+        self.assertGreater(off, 170 * 60.0)                                # the far side of the earth
+        off, t = descent.nearest_on_leg(0.0, 180.0, (0.0, 179.0), (0.0, -179.0))
+        self.assertAlmostEqual(off, 0.0, delta=0.1)
+        self.assertAlmostEqual(t, 0.5, delta=0.01)
+
+    def test_a_leg_near_the_pole_is_measured_on_the_sphere(self):  # pass 16, R83
+        off, _ = descent.nearest_on_leg(89.4, 0.0, (88.8, -60.0), (88.8, 60.0))
+        self.assertLess(off, 3.0)
+        off, t = descent.nearest_on_leg(10.0, 10.0, (10.0, 10.0), (10.0, 10.0))  # a zero-length leg
+        self.assertEqual((off, t), (0.0, 0.0))
 
     def test_progress_does_not_go_back_to_an_earlier_leg(self):
         # A dogleg out and back: the third leg passes over the first one.
         progress = descent.RouteProgress([(0.0, 0.0), (0.0, 2.0), (1.0, 2.0), (1.0, 0.0), (0.0, 0.0)])
         progress.remaining(1.0, 1.0)                                       # on the third leg
-        left, _ = progress.remaining(0.3, 1.0)                             # nearer the first leg than the third
+        left, _, _ = progress.remaining(0.3, 1.0)                          # nearer the first leg than the third
         self.assertAlmostEqual(left, 120.0, delta=1.0)                     # still the third leg: 60 + 60 to go
         self.assertLess(left, 4 * 60.0)                                    # not measured from the first leg
 
@@ -194,7 +261,9 @@ class AlertRules(unittest.TestCase):
         self.assertFalse(rules.still_due(rules.TOP_OF_DESCENT, {**published, rules.PILOT_CONNECTED: ("off", {})}))
 
     def test_finished_only_when_inactive(self):
-        self.assertTrue(rules.descent_finished(("inactive", {})))
+        self.assertTrue(rules.descent_finished(("inactive", {"flight_ended": True})))
+        self.assertFalse(rules.descent_finished(("inactive", {"flight_ended": False})))   # R75
+        self.assertFalse(rules.descent_finished(("inactive", {})))
         self.assertFalse(rules.descent_finished(self.state("descending")))
         self.assertFalse(rules.descent_finished(None))
 
@@ -210,10 +279,11 @@ class Engine(unittest.TestCase):
         return {"latitude": lat, "longitude": lon, "altitude": alt, "groundspeed": gs, "last_updated": str(self.n),
                 "flight_plan": {"arrival": ARR, "cruise_tas": "450"}}
 
-    def run_polls(self, lat, lon, count=3):
+    def run_polls(self, lat, lon, count=4, heading=90.0, arrival=ARR, pilot=None):
         for _ in range(count):
-            pilot = self.pilot(lat, lon)
-            self.app._publish_top_of_descent(engine_mod.Point(lon, lat), 35000.0, 450.0, pilot)
+            record = pilot or self.pilot(lat, lon)
+            record["flight_plan"]["arrival"] = arrival
+            self.app._publish_top_of_descent(engine_mod.Point(lon, lat), 35000.0, 450.0, heading, record)
         return self.app.states[engine_mod.TOP_OF_DESCENT_ENTITY_ID]
 
     def with_vatspy(self, lat, lon):
@@ -231,14 +301,14 @@ class Engine(unittest.TestCase):
     def test_along_the_route_while_on_it(self):
         self.with_vatspy(0.0, 2.0)
         # A route that bends north: longer than the straight line.
-        self.app._route_progress = descent.RouteProgress([(0.0, 0.0), (0.4, 1.0), (0.0, 2.0)])
+        self.app._route_progress = descent.RouteProgress([(0.0, 0.0), (0.4, 1.0), (0.0, 2.0)], arrival=ARR)
         state, attrs = self.run_polls(0.0, 0.0)
         self.assertEqual(attrs["distance_basis"], "route")
         self.assertGreater(attrs["remaining_nm"], 120)
 
     def test_off_the_route_falls_back_to_straight_line(self):
         self.with_vatspy(0.0, 5.0)
-        self.app._route_progress = descent.RouteProgress([(3.0, 0.0), (3.0, 5.0), (0.0, 5.0)])   # 180 nm away
+        self.app._route_progress = descent.RouteProgress([(3.0, 0.0), (3.0, 5.0), (0.0, 5.0)], arrival=ARR)
         state, attrs = self.run_polls(0.0, 0.0)
         self.assertEqual(attrs["distance_basis"], "direct")
 
@@ -265,6 +335,49 @@ class Engine(unittest.TestCase):
         self.app._clear_coverage_state()
         self.assertEqual(self.app.states[engine_mod.TOP_OF_DESCENT_ENTITY_ID][0], "inactive")
         self.assertIsNone(self.app._descent._cruise_ft)
+        # What Home Assistant shows is the engine's merged record: nothing of the flight is left (R81).
+        state, merged = self.app._published_states[engine_mod.TOP_OF_DESCENT_ENTITY_ID]
+        self.assertTrue(merged["flight_ended"])
+        for key in ("arrival", "cruise_level_ft", "remaining_nm", "minutes_to_tod", "distance_basis"):
+            self.assertIsNone(merged[key], key)
+
+    def test_first_seen_in_cruise_without_navdata_or_takeoff(self):  # pass 16, R75 and R76
+        self.app._airborne_latched = False                                 # a reload, or joined in cruise
+        self.with_vatspy(0.0, 5.0)
+        states = []
+        for _ in range(4):
+            states.append(self.run_polls(0.0, 0.0, count=1)[0])
+        self.assertNotIn("inactive", states)
+        self.assertEqual(states[-1], "cruise")
+
+    def test_a_refile_does_not_use_the_old_route(self):  # pass 16, R77
+        self.with_vatspy(0.0, 2.0)
+        airports = self.app._geometry.ctr_raw.airports
+        airports["ZZBB"] = load("core.advisory").Airport(0.0, 8.0, frozenset({"ZZBB"}))
+        self.app._route_progress = descent.RouteProgress([(0.0, 0.0), (0.0, 1.0), (0.0, 2.0)], arrival=ARR)
+        state, attrs = self.run_polls(0.0, 0.0, arrival="ZZBB")
+        self.assertEqual((attrs["distance_basis"], attrs["remaining_nm"]), ("direct", 480))
+
+    def test_new_navdata_drops_the_route(self):  # pass 16, R77
+        self.app._route_progress = descent.RouteProgress([(0.0, 0.0), (0.0, 1.0)], arrival=ARR)
+        self.app.nat_tracks_url = None
+        nav = engine_mod.NavDataSnapshot(
+            version=2, fix_coords={}, airport_coords={}, airway_graph={}, loaded_at=0.0, load_issue_count=0,
+            cycle=None, valid_until=None, source_mtime=None)
+        self.app._apply_navdata_snapshot({"snapshot": nav})
+        self.assertIsNone(self.app._route_progress)
+
+    def test_an_unchanged_record_without_last_updated_is_one_update(self):  # pass 16, R84
+        self.with_vatspy(0.0, 5.0)
+        record = self.pilot(0.0, 0.0)
+        del record["last_updated"]
+        self.assertEqual(self.run_polls(0.0, 0.0, count=6, pilot=record)[0], "not_level")
+
+    def test_a_direct_to_the_field_leaves_the_route(self):  # pass 16, R85
+        self.with_vatspy(3.0, 3.0)
+        self.app._route_progress = descent.RouteProgress([(0.0, 0.0), (0.0, 4.0), (3.0, 3.0)], arrival=ARR)
+        state, attrs = self.run_polls(0.2, 2.0, heading=descent._bearing(0.2, 2.0, 3.0, 3.0))
+        self.assertEqual(attrs["distance_basis"], "direct")
 
 
 if __name__ == "__main__":

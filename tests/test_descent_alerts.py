@@ -56,7 +56,7 @@ class DescentAlert(Base):
     async def test_the_same_trip_after_landing_is_a_new_alert(self):
         self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=38)
         await self.hass.settle()
-        self.publish(rules.DESCENT, "inactive", lead_minutes=5.0)
+        self.publish(rules.DESCENT, "inactive", lead_minutes=5.0, flight_ended=True)
         self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=38)
         await self.hass.settle()
         self.assertEqual(len(self.messages()), 2)
@@ -74,6 +74,32 @@ class DescentAlert(Base):
         self.descent("approaching", minutes_to_tod=4, distance_to_tod_nm=30)
         await self.hass.settle()
         self.assertEqual(len(self.messages()), 1)
+
+    async def test_a_reload_warm_up_does_not_forget_what_was_said(self):  # pass 16, R75
+        self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=38)
+        await self.hass.settle()
+        self.alerts.stop()
+        self.tracker.published = {rules.PILOT_CONNECTED: ("on", {})}
+        self.alerts = alerts_mod.AlertManager(self.hass, self.entry, self.tracker)
+        self.alerts.start()
+        # The new engine's first polls, before it knows the aircraft is airborne.
+        self.publish(rules.DESCENT, "inactive", arrival=ARR, flight_ended=False)
+        self.descent("not_level")
+        self.descent("descend_now")
+        await self.hass.settle()
+        self.assertEqual(len(self.messages()), 1)
+
+    async def test_an_alert_that_lapsed_while_waiting_is_said_when_due_again(self):  # pass 16, R78
+        await self.alerts._lock.acquire()                                  # an announcement is playing
+        self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=38)
+        self.descent("cruise", minutes_to_tod=6, distance_to_tod_nm=46)
+        self.alerts._lock.release()
+        await self.hass.settle()
+        self.assertEqual(self.messages(), [])
+        self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=37)
+        self.descent("descend_now")
+        await self.hass.settle()
+        self.assertEqual(self.messages(), [f"Top of descent for {ARR} in about 5 minutes, 37 nm."])
 
     async def test_a_descent_begun_while_waiting_its_turn_is_not_said(self):
         self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=38)

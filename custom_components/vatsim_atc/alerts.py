@@ -329,7 +329,14 @@ class AlertManager:
                     return
                 # Read again now that it is this alert's turn: the switch, the mode or the
                 # flight may have changed while an earlier announcement played.
-                if not self.enabled.get(kind, True) or not rules.still_due(kind, self._tracker.published):
+                if not self.enabled.get(kind, True):
+                    return
+                if not rules.still_due(kind, self._tracker.published):
+                    if kind == rules.TOP_OF_DESCENT:
+                        # Not due any more by the time its turn came (the estimate moved back to
+                        # cruise): not said, so the next time it is due it is said (R78). The
+                        # switch being off, above, still uses it up, as for the other alerts.
+                        self._descent_said = None
                     return
                 await self.async_announce(message[0], message[1], self.mode, *message[2:3])
         finally:
