@@ -199,6 +199,28 @@ def descent_key(state: State) -> Optional[Tuple[Any, Any]]:
     return attrs.get("arrival"), attrs.get("cruise_level_ft")
 
 
+# core/descent.py STEP_CLIMB_FT, copied for the same reason (a test keeps them equal).
+_DESCENT_STEP_CLIMB_FT = 2000
+
+
+def descent_already_said(key: Optional[Tuple[Any, Any]], said: Optional[Tuple[Any, Any]]) -> bool:
+    """Whether the alert for key was already given as said. The same arrival counts as said
+    unless the level is a step climb above the one it was given at, the rule the tracker
+    applies (core/descent.py). Compared here too because a reload starts a new tracker that
+    no longer knows that level: a level-off lower in the descent, or the cruise read 60 ft
+    higher and rounded up, would otherwise be a new alert (review pass 17, R87)."""
+    if key is None or said is None:
+        return False
+    if key == said:
+        return True
+    if key[0] != said[0]:
+        return False                                    # a diversion: a new descent
+    try:
+        return float(key[1]) < float(said[1]) + _DESCENT_STEP_CLIMB_FT
+    except (TypeError, ValueError):
+        return False
+
+
 def descent_finished(state: State) -> bool:
     """The flight is over (on the ground, or disconnected). Not an inactive state that only
     means airborne is not known yet, as on the first polls after a reload (review pass 16, R75)."""

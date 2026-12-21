@@ -101,6 +101,39 @@ class DescentAlert(Base):
         await self.hass.settle()
         self.assertEqual(self.messages(), [f"Top of descent for {ARR} in about 5 minutes, 37 nm."])
 
+    def reload(self):
+        self.alerts.stop()
+        self.tracker.published = {rules.PILOT_CONNECTED: ("on", {})}
+        self.alerts = alerts_mod.AlertManager(self.hass, self.entry, self.tracker)
+        self.alerts.start()
+
+    async def test_a_reload_then_a_new_level_reading_is_not_a_new_alert(self):  # pass 17, R87
+        self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=38)
+        await self.hass.settle()
+        self.reload()
+        self.descent("approaching", level=35100, minutes_to_tod=4, distance_to_tod_nm=30)  # 60 ft up, rounded
+        self.reload()
+        self.descent("descend_now", level=18000)                          # a level-off in the descent
+        await self.hass.settle()
+        self.assertEqual(len(self.messages()), 1)
+        self.descent("approaching", level=37000, minutes_to_tod=5, distance_to_tod_nm=38)  # a step climb
+        await self.hass.settle()
+        self.assertEqual(len(self.messages()), 2)
+
+    async def test_a_reload_with_the_alert_still_waiting_does_not_use_it_up(self):  # pass 17, R88
+        await self.alerts._lock.acquire()                                  # an announcement is playing
+        self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=38)
+        self.descent("cruise", minutes_to_tod=6, distance_to_tod_nm=46)
+        self.alerts.stop()
+        self.assertIsNone(self.hass.data[alerts_mod.BASELINES]["entry1"][3])
+        self.tracker.published = {rules.PILOT_CONNECTED: ("on", {})}
+        self.alerts = alerts_mod.AlertManager(self.hass, self.entry, self.tracker)
+        self.alerts.start()
+        self.descent("not_level")
+        self.descent("descend_now")
+        await self.hass.settle()
+        self.assertEqual(self.messages(), [f"At top of descent for {ARR}. Request descent."])
+
     async def test_a_descent_begun_while_waiting_its_turn_is_not_said(self):
         self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=38)
         self.tracker.published = {**self.tracker.published, rules.DESCENT: ("descending", {"arrival": ARR})}

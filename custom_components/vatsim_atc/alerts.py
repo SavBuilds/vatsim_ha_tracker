@@ -211,7 +211,10 @@ class AlertManager:
                 previous[rules.DESTINATION] = self._carried_destination
             if confirm is None:
                 confirm = self._carried_confirm
-        return time.monotonic(), previous, confirm, self._descent_said
+        # A top of descent alert still waiting for its turn was marked said but never played:
+        # handed on as not said, so the next sender gives it if it is due again (R88).
+        said = None if rules.TOP_OF_DESCENT in self._pending else self._descent_said
+        return time.monotonic(), previous, confirm, said
 
     @callback
     def _on_publish(self, source: str) -> None:
@@ -276,7 +279,7 @@ class AlertManager:
                 self._descent_said = None       # flight over: the same trip tomorrow is a new alert
                 return
             key = rules.descent_key(new)
-            if key is None or key == self._descent_said:
+            if key is None or rules.descent_already_said(key, self._descent_said):
                 return
             # Marked said even with the switch off, as the other alerts are: turning it on
             # later does not bring back a countdown already past.

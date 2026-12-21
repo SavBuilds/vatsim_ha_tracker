@@ -90,6 +90,13 @@ ROUTE_ALIGN_DEG = 45.0
 # Legs whose distance from the aircraft is within this of the nearest are a tie, settled by
 # direction of travel: an out-and-back route has two legs over the same ground (R82).
 LEG_TIE_NM = 1.0
+# A move forward of more than one leg is taken only when the next call picks the same leg: a
+# heading caught in a turn where the route crosses itself could otherwise skip most of the
+# route at once, and the search never looks back that far again (R90).
+JUMP_CONFIRM_CALLS = 2
+# The heading must be off the leg on this many calls in a row before the route is left: a
+# turn lasts a poll or two, a direct to the field lasts (R90).
+UNALIGNED_CALLS = 2
 # Every attribute the sensor can carry. Each publish names all of them, None for those that
 # do not apply, because the engine merges a publish into the last one and a key left out
 # would keep the previous flight's value (R81).
@@ -167,6 +174,9 @@ class RouteProgress:
         for j in range(len(legs) - 2, -1, -1):
             self._after[j] = self._after[j + 1] + legs[j + 1]
         self._leg = 0
+        self._jump: Optional[int] = None              # a forward jump waiting for confirmation
+        self._jump_calls = 0
+        self._unaligned = 0                           # calls in a row with the heading off the leg
 
     def remaining(self, lat: float, lon: float,
                   heading_deg: Optional[float] = None) -> Optional[Tuple[float, float, bool]]:
@@ -179,20 +189,58 @@ class RouteProgress:
         for j in range(max(0, self._leg - 1), len(self._legs)):
             off, t = nearest_on_leg(lat, lon, self.points[j], self.points[j + 1])
             found.append((off, j, t))
-        nearest = min(f[0] for f in found)
-        tied = [f for f in found if f[0] <= nearest + LEG_TIE_NM]
+        off, leg, t = self._pick(found, heading_deg)
+        if leg > self._leg + 1:
+            # A jump: taken only once confirmed (R90). Until then, the best leg that is not one.
+            if self._jump == leg:
+                self._jump_calls += 1
+            else:
+                self._jump, self._jump_calls = leg, 1
+            if self._jump_calls < JUMP_CONFIRM_CALLS:
+                off, leg, t = self._pick([f for f in found if f[1] <= self._leg + 1], heading_deg)
+        else:
+            self._jump, self._jump_calls = None, 0
         if heading_deg is None:
-            off, leg, t = tied[0]
             aligned = True
         else:
-            off, leg, t = min(tied, key=lambda f: (_angle_between(heading_deg, self._leg_bearing(f[1])), f[1]))
-            aligned = _angle_between(heading_deg, self._leg_bearing(leg)) <= ROUTE_ALIGN_DEG
+            if _angle_between(heading_deg, self._course(leg, t)) <= ROUTE_ALIGN_DEG:
+                self._unaligned = 0
+            else:
+                self._unaligned += 1
+            aligned = self._unaligned < UNALIGNED_CALLS
         self._leg = leg
         return (1.0 - t) * self._legs[leg] + self._after[leg], off, aligned
 
-    def _leg_bearing(self, j: int) -> float:
+    def _pick(self, found: List[Tuple[float, int, float]],
+              heading_deg: Optional[float]) -> Tuple[float, int, float]:
+        nearest = min(f[0] for f in found)
+        tied = [f for f in found if f[0] <= nearest + LEG_TIE_NM]
+        if heading_deg is None:
+            return tied[0]
+        return min(tied, key=lambda f: (_angle_between(heading_deg, self._course(f[1], f[2])), f[1]))
+
+    def _course(self, j: int, t: float) -> float:
+        """The leg's course where the aircraft is abeam it, not at its start: a great circle
+        changes course along the way, a lot on a long leg far from the equator (R89)."""
         a, b = self.points[j], self.points[j + 1]
-        return _bearing(a[0], a[1], b[0], b[1])
+        if (1.0 - t) * self._legs[j] < 0.1:
+            # At the end: the course arriving at b, the reverse of the course from b back to a.
+            return (_bearing(b[0], b[1], a[0], a[1]) + 180.0) % 360.0
+        p = _point_on_leg(a, b, t)
+        return _bearing(p[0], p[1], b[0], b[1])
+
+
+def _point_on_leg(a: Tuple[float, float], b: Tuple[float, float], t: float) -> Tuple[float, float]:
+    """The point a fraction t of the way along the great circle from a to b."""
+    p1, l1, p2, l2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    d = geo.distance_nm(a[0], a[1], b[0], b[1]) / geo.EARTH_RADIUS_NM
+    if d < 1e-9 or abs(math.sin(d)) < 1e-9:
+        return a                                       # no leg, or ends opposite: no one circle
+    fa, fb = math.sin((1.0 - t) * d) / math.sin(d), math.sin(t * d) / math.sin(d)
+    x = fa * math.cos(p1) * math.cos(l1) + fb * math.cos(p2) * math.cos(l2)
+    y = fa * math.cos(p1) * math.sin(l1) + fb * math.cos(p2) * math.sin(l2)
+    z = fa * math.sin(p1) + fb * math.sin(p2)
+    return math.degrees(math.atan2(z, math.hypot(x, y))), math.degrees(math.atan2(y, x))
 
 
 def _bearing(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -222,10 +270,11 @@ def nearest_on_leg(lat: float, lon: float, a: Tuple[float, float], b: Tuple[floa
     along = math.acos(max(-1.0, min(1.0, math.cos(d13) / max(math.cos(cross), 1e-12))))
     if math.cos(relative) < 0:
         along = -along                                 # behind the start of the leg
-    if along <= 0:
-        return d13 * r, 0.0
-    if along >= d12:
-        return geo.distance_nm(b[0], b[1], lat, lon), 1.0
+    if along <= 0 or along >= d12:
+        # Beyond the leg: the nearer end. On a sphere a point behind the start can still be
+        # nearer the far end of a long leg (R91).
+        to_a, to_b = d13 * r, geo.distance_nm(b[0], b[1], lat, lon)
+        return (to_a, 0.0) if to_a <= to_b else (to_b, 1.0)
     return abs(cross) * r, along / d12
 
 
@@ -264,12 +313,16 @@ class DescentWatch:
             self._ground = self._ground + 1 if s.groundspeed_kt < ON_GROUND_KT else 0
         if self._ground >= ON_GROUND_SAMPLES:
             # Landed (anywhere) or still at the gate: the flight is over (R79).
-            ground = self._ground
+            ground, ids = self._ground, self._ids
             self.reset()
-            self._ground = ground
+            self._ground, self._ids = ground, ids
             return INACTIVE, blank_attributes(self.lead_minutes, arrival=arrival, flight_ended=True)
         if arrival is None:
+            # The flight plan cleared, maybe after landing. The ground count and the update ids
+            # go on, so taxiing in with no flight plan still ends the flight (R86).
+            ground, ids = self._ground, self._ids
             self.reset()
+            self._ground, self._ids = ground, ids
             return INACTIVE, blank_attributes(self.lead_minutes)
         if not s.airborne:
             # Not known to be airborne yet, which is not the end of a flight: after a reload the

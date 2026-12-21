@@ -96,6 +96,16 @@ class Arming(unittest.TestCase):
             state, _ = self.watch.update(sample(alt, remaining=60))
         self.assertEqual(state, descent.NOT_LEVEL)
 
+    def test_taxiing_in_with_the_flight_plan_cleared_ends_the_flight(self):  # pass 17, R86
+        self.assertEqual(level_at(self.watch, 35000, remaining=100)[0], descent.DESCEND_NOW)
+        for _ in range(descent.ON_GROUND_SAMPLES):                         # one update seen three times
+            state, attrs = self.watch.update(sample(0, gs=10.0, arrival="", airborne=False, sid="g"))
+        self.assertFalse(attrs["flight_ended"])
+        for _ in range(descent.ON_GROUND_SAMPLES - 1):
+            state, attrs = self.watch.update(sample(0, gs=10.0, arrival="", airborne=False))
+        self.assertEqual(state, descent.INACTIVE)
+        self.assertTrue(attrs["flight_ended"])
+
     def test_a_level_below_ten_thousand_is_not_a_cruise(self):
         self.assertEqual(level_at(self.watch, 8000)[0], descent.NOT_LEVEL)
 
@@ -208,8 +218,39 @@ class Route(unittest.TestCase):
         # The field lies about 20 degrees off north; the first leg runs east.
         progress = descent.RouteProgress([(0.0, 0.0), (0.0, 4.0), (3.0, 3.0)])
         toward_field = descent._bearing(0.2, 2.0, 3.0, 3.0)
-        self.assertFalse(progress.remaining(0.2, 2.0, toward_field)[2])
+        self.assertTrue(progress.remaining(0.2, 2.0, toward_field)[2])     # one call: may be a turn
+        self.assertFalse(progress.remaining(0.2, 2.0, toward_field)[2])    # two in a row: left it
         self.assertTrue(progress.remaining(0.2, 2.0, 90.0)[2])
+
+    def test_the_course_is_taken_where_the_aircraft_is_on_a_long_leg(self):  # pass 17, R89
+        # A great circle from 60 W to 60 E at 70 N leaves at about 32 degrees, arrives at about 148.
+        a, b = (70.0, -60.0), (70.0, 60.0)
+        progress = descent.RouteProgress([a, b])
+        for _ in range(3):
+            self.assertTrue(progress.remaining(70.0, 60.0, 149.0)[2])      # at the end, on course
+        middle = descent._point_on_leg(a, b, 0.5)
+        progress = descent.RouteProgress([a, b])
+        for _ in range(3):
+            self.assertTrue(progress.remaining(middle[0], middle[1], 90.0)[2])
+        for _ in range(2):
+            aligned = progress.remaining(middle[0], middle[1], 32.0)[2]    # the start's course
+        self.assertFalse(aligned)
+
+    def test_a_turn_where_the_route_crosses_itself_does_not_skip_ahead(self):  # pass 17, R90
+        # East along the equator, north, west, then south across the first leg at 5 E.
+        progress = descent.RouteProgress([(0.0, 0.0), (0.0, 10.0), (5.0, 10.0), (5.0, 5.0), (-5.0, 5.0)])
+        whole = 10 * 60.0 + 5 * 60.0 + 5 * 60.0 + 10 * 60.0
+        self.assertAlmostEqual(progress.remaining(0.0, 4.9, 90.0)[0], whole - 4.9 * 60.0, delta=2.0)
+        at_crossing = progress.remaining(0.0, 5.0, 145.0)[0]               # turning: nearer leg 4's course
+        self.assertAlmostEqual(at_crossing, whole - 5.0 * 60.0, delta=2.0)  # not leg 4's 300 nm
+        left, off, aligned = progress.remaining(0.0, 5.1, 90.0)
+        self.assertAlmostEqual(left, whole - 5.1 * 60.0, delta=2.0)
+        self.assertTrue(aligned)
+
+    def test_beyond_a_long_leg_the_nearer_end_counts(self):  # pass 17, R91
+        off, t = descent.nearest_on_leg(0.0, -170.0, (0.0, 0.0), (0.0, 120.0))
+        self.assertAlmostEqual(off, 70 * 60.0, delta=10.0)                 # 70 degrees to the far end
+        self.assertEqual(t, 1.0)
 
     def test_a_leg_across_the_date_line_is_measured_where_it_is(self):  # pass 16, R83
         off, t = descent.nearest_on_leg(0.0, 0.0, (0.0, 179.0), (0.0, -179.0))
@@ -227,7 +268,8 @@ class Route(unittest.TestCase):
     def test_progress_does_not_go_back_to_an_earlier_leg(self):
         # A dogleg out and back: the third leg passes over the first one.
         progress = descent.RouteProgress([(0.0, 0.0), (0.0, 2.0), (1.0, 2.0), (1.0, 0.0), (0.0, 0.0)])
-        progress.remaining(1.0, 1.0)                                       # on the third leg
+        progress.remaining(1.0, 1.0)                                       # on the third leg: a jump
+        progress.remaining(1.0, 1.0)                                       # confirmed (R90)
         left, _, _ = progress.remaining(0.3, 1.0)                          # nearer the first leg than the third
         self.assertAlmostEqual(left, 120.0, delta=1.0)                     # still the third leg: 60 + 60 to go
         self.assertLess(left, 4 * 60.0)                                    # not measured from the first leg
@@ -266,6 +308,20 @@ class AlertRules(unittest.TestCase):
         self.assertFalse(rules.descent_finished(("inactive", {})))
         self.assertFalse(rules.descent_finished(self.state("descending")))
         self.assertFalse(rules.descent_finished(None))
+
+
+class AlreadySaid(unittest.TestCase):  # pass 17, R87
+    def test_the_step_climb_rule_matches_the_tracker(self):
+        self.assertEqual(rules._DESCENT_STEP_CLIMB_FT, descent.STEP_CLIMB_FT)
+
+    def test_same_arrival_below_a_step_climb_is_said(self):
+        said = (ARR, 35000)
+        self.assertTrue(rules.descent_already_said((ARR, 35000), said))
+        self.assertTrue(rules.descent_already_said((ARR, 35100), said))
+        self.assertTrue(rules.descent_already_said((ARR, 18000), said))
+        self.assertFalse(rules.descent_already_said((ARR, 37000), said))
+        self.assertFalse(rules.descent_already_said(("ZZBB", 35000), said))
+        self.assertFalse(rules.descent_already_said((ARR, 35000), None))
 
 
 class Engine(unittest.TestCase):
