@@ -287,13 +287,15 @@ class AlertRules(unittest.TestCase):
         self.assertIsNone(rules.descent_key(None))
 
     def test_wording(self):
+        # No figures and no airport code: an estimate, and speech spells a code out.
         msg = rules.descent_message(self.state("approaching", minutes_to_tod=5, distance_to_tod_nm=38))
-        self.assertEqual(msg, ("VATSIM Top of Descent", f"Top of descent for {ARR} in about 5 minutes, 38 nm.",
-                               f"Top of descent for {ARR} in about 5 minutes, 38 miles."))
-        self.assertIn("1 minute,", rules.descent_message(
-            self.state("approaching", minutes_to_tod=1, distance_to_tod_nm=8))[1])
-        self.assertEqual(rules.descent_message(self.state("descend_now"))[1],
-                         f"At top of descent for {ARR}. Request descent.")
+        self.assertEqual(msg, ("VATSIM Top of Descent", "Calculated top of descent coming up."))
+        self.assertEqual(rules.descent_message(self.state("descend_now")),
+                         ("VATSIM Top of Descent", "At calculated top of descent."))
+        for value in ("approaching", "descend_now"):
+            text = " ".join(rules.descent_message(self.state(value, minutes_to_tod=5, distance_to_tod_nm=38)))
+            self.assertNotIn(ARR, text)
+            self.assertNotIn("38", text)
         self.assertIsNone(rules.descent_message(self.state("cruise")))
 
     def test_still_due_needs_the_flight_and_the_state(self):

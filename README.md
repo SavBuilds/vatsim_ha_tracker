@@ -6,7 +6,7 @@ It is a custom integration: one install, one setup dialog that asks for your VAT
 
 Needs Home Assistant 2026.10 or later.
 
-**Status: beta (2.0.0b23).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
+**Status: beta (2.0.0b24).** Version 2 is a rewrite of this project as a Home Assistant integration. The tracking logic is the same as version 1, the AppDaemon app, and was compared against it on live data. The Home Assistant side is new. Expect rough edges and please report them.
 
 ---
 
@@ -162,6 +162,7 @@ Neither the VATSIM feed nor the simulator gives a top of descent, so the integra
 - **Distance to go:** along your filed route while you are within 30 nm of it and heading along it (within 45 degrees of the leg's course where you are, for two feed updates in a row, so a turn does not count), when navigation data is set and the route resolves to the arrival airport. Otherwise straight line to the airport, which is never longer than the route. A straight line errs early; the route can err late if you are given a shortcut while still on the route's heading, so treat the warning as a reminder, not a figure to fly.
 - **Field elevation** is not known yet and is taken as 0 ft, which also errs early: 3 nm per 1,000 ft of elevation.
 - **Cruise level** is where your altitude holds steady (within 200 ft over four feed updates, about 45 s) at or above 10,000 ft, not the filed altitude, so a level you were given instead of the one you filed is what counts. A climb slower than about 260 ft/min (200 ft in 45 s) can still read as level for a moment.
+- **What it says:** "Calculated top of descent coming up.", or "At calculated top of descent." when you are already past it. No time, distance or airport code: the estimate is not exact enough to quote, and speech would spell the code letter by letter. The figures are on the sensor.
 - **One warning per cruise level and arrival.** A step climb of 2,000 ft or more, or a new arrival, gives a new one. A level-off in the descent does not. Below 10,000 ft no cruise level is taken, so short low flights get no warning.
 - **The flight ends** when you disconnect, or after three feed updates below 40 kt (landed, or at the gate), wherever that is. The next flight gets its own warning.
 - After a restart of Home Assistant in flight, the warning can be given once more; a reload of the integration does not repeat it.

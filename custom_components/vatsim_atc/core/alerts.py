@@ -231,19 +231,14 @@ def descent_finished(state: State) -> bool:
 
 
 def descent_message(state: State) -> Optional[Message]:
+    """No time, distance or airport: the top of descent is an estimate from the feed (3 to 1
+    rule, wind guessed from groundspeed), so figures read as more exact than they are, and
+    speech spells an ICAO code letter by letter."""
     if descent_key(state) is None:
         return None
-    value, attrs = _parts(state)
-    arrival = attrs.get("arrival")
-    if value == "descend_now":
-        return "VATSIM Top of Descent", f"At top of descent for {arrival}. Request descent."
-    minutes, miles = attrs.get("minutes_to_tod"), attrs.get("distance_to_tod_nm")
-    if minutes is None or miles is None:
-        return "VATSIM Top of Descent", f"Top of descent for {arrival} is close."
-    unit = "minute" if minutes == 1 else "minutes"
-    return ("VATSIM Top of Descent",
-            f"Top of descent for {arrival} in about {minutes} {unit}, {miles} nm.",
-            f"Top of descent for {arrival} in about {minutes} {unit}, {miles} miles.")
+    if _parts(state)[0] == "descend_now":
+        return "VATSIM Top of Descent", "At calculated top of descent."
+    return "VATSIM Top of Descent", "Calculated top of descent coming up."
 
 
 FEED_HEALTH = "sensor.vatsim_feed_health"

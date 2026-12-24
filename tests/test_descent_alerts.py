@@ -28,7 +28,7 @@ class DescentAlert(Base):
         self.descent("cruise", minutes_to_tod=20, distance_to_tod_nm=150)
         self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=38)
         await self.hass.settle()
-        self.assertEqual(self.messages(), [f"Top of descent for {ARR} in about 5 minutes, 38 nm."])
+        self.assertEqual(self.messages(), ["Calculated top of descent coming up."])
         self.descent("approaching", minutes_to_tod=4, distance_to_tod_nm=30)
         self.descent("descend_now")
         await self.hass.settle()
@@ -42,7 +42,7 @@ class DescentAlert(Base):
         self.descent("not_level")
         self.descent("descend_now")
         await self.hass.settle()
-        self.assertEqual(self.messages(), [f"At top of descent for {ARR}. Request descent."])
+        self.assertEqual(self.messages(), ["At calculated top of descent."])
 
     async def test_switched_off_when_due_is_not_said_later(self):
         self.alerts.enabled[rules.TOP_OF_DESCENT] = False
@@ -99,7 +99,7 @@ class DescentAlert(Base):
         self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=37)
         self.descent("descend_now")
         await self.hass.settle()
-        self.assertEqual(self.messages(), [f"Top of descent for {ARR} in about 5 minutes, 37 nm."])
+        self.assertEqual(self.messages(), ["Calculated top of descent coming up."])
 
     def reload(self):
         self.alerts.stop()
@@ -132,7 +132,7 @@ class DescentAlert(Base):
         self.descent("not_level")
         self.descent("descend_now")
         await self.hass.settle()
-        self.assertEqual(self.messages(), [f"At top of descent for {ARR}. Request descent."])
+        self.assertEqual(self.messages(), ["At calculated top of descent."])
 
     async def test_a_descent_begun_while_waiting_its_turn_is_not_said(self):
         self.descent("approaching", minutes_to_tod=5, distance_to_tod_nm=38)
